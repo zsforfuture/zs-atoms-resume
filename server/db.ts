@@ -45,18 +45,9 @@ CREATE TABLE IF NOT EXISTS app_files (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (project_id, path)
 );
-CREATE TABLE IF NOT EXISTS llm_providers (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  base_url TEXT NOT NULL,
-  api_key TEXT NOT NULL,
-  model TEXT NOT NULL,
-  is_active INTEGER NOT NULL DEFAULT 0,
-  last_test_at TEXT,
-  last_test_ok INTEGER,
-  last_test_detail TEXT,
-  created_at TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 `;
@@ -71,11 +62,18 @@ function createDb(): DatabaseSync {
   return db;
 }
 
-const globalForDb = globalThis as unknown as { __atomsDb?: DatabaseSync };
+const globalForDb = globalThis as unknown as { __atomsDb?: DatabaseSync; __atomsSchemaV?: number };
+
+// 修改 SCHEMA 后递增版本号:dev 热重载或进程升级时自动补齐新表(IF NOT EXISTS 幂等)
+const SCHEMA_VERSION = 3;
 
 export function getDb(): DatabaseSync {
   if (!globalForDb.__atomsDb) {
     globalForDb.__atomsDb = createDb();
+  }
+  if (globalForDb.__atomsSchemaV !== SCHEMA_VERSION) {
+    globalForDb.__atomsDb.exec(SCHEMA);
+    globalForDb.__atomsSchemaV = SCHEMA_VERSION;
   }
   return globalForDb.__atomsDb;
 }

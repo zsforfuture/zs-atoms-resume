@@ -9,7 +9,7 @@ import {
 } from "../repo";
 import { buildSpec, generateCode, makeArchitecture, makeDesign, makePrd, reviewCode } from "./engine";
 import type { AgentRole, ArtifactType } from "@/lib/types";
-import { chat, getLlmConfig } from "../llm/client";
+import { chat, getActiveLlm } from "../llm/client";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -68,7 +68,7 @@ export async function runPipeline(projectId: string, prompt: string): Promise<vo
       type: "prd",
       title: `产品需求文档 · ${spec.appName}`,
       produce: async () => {
-        if (getLlmConfig()) {
+        if (getActiveLlm()) {
           try {
             const result = await chat(
               [

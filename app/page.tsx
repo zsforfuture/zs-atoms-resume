@@ -14,6 +14,7 @@ const EXAMPLES = [
 interface LlmStatus {
   configured: boolean;
   engine: string;
+  name: string | null;
   model: string | null;
   hint: string;
 }
@@ -83,8 +84,11 @@ export default function Home() {
         <div className="ml-auto flex items-center gap-3 text-xs text-ink-500">
           <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 ${llm?.configured ? "border-emerald-200 text-emerald-600" : "border-ink-300/60"}`}>
             <i className={`h-1.5 w-1.5 rounded-full ${llm?.configured ? "bg-emerald-500" : "bg-ink-300"}`} />
-            {llm?.configured ? `LLM · ${llm.model}` : "内置引擎"}
+            {llm?.configured ? `${llm.name} · ${llm.model}` : "内置引擎"}
           </span>
+          <Link href="/settings" className="rounded-full border border-ink-300/60 px-3 py-1 hover:border-brand-500 hover:text-brand-600">
+            模型设置
+          </Link>
           <button onClick={testLlm} disabled={testing} className="rounded-full border border-ink-300/60 px-3 py-1 hover:border-brand-500 hover:text-brand-600 disabled:opacity-50">
             {testing ? "自检中…" : "LLM 自检"}
           </button>

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { addMessage, createProject, listProjects } from "@/server/repo";
 import { runPipeline } from "@/server/agents/pipeline";
-import { getLlmConfig } from "@/server/llm/client";
+import { getActiveLlm } from "@/server/llm/client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,7 +16,7 @@ export async function POST(req: Request) {
   if (!prompt) return NextResponse.json({ error: "prompt 不能为空" }, { status: 400 });
   if (prompt.length > 2000) return NextResponse.json({ error: "prompt 过长(上限 2000 字)" }, { status: 400 });
 
-  const engine = getLlmConfig() ? "llm" : "builtin";
+  const engine = getActiveLlm() ? "llm" : "builtin";
   const project = createProject(prompt, engine);
   addMessage(project.id, "user", prompt);
 
