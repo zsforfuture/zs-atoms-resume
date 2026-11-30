@@ -1,0 +1,25 @@
+#!/bin/sh
+# commit-msg hook: 校验提交信息格式 [姓名][feature/bug] 总结内容
+# 安装方式: cp scripts/commit-msg .git/hooks/commit-msg && chmod +x .git/hooks/commit-msg
+
+MSG_FILE="$1"
+FIRST_LINE=$(head -n 1 "$MSG_FILE" | tr -d '\r')
+
+# 放行 Git 自动生成的提交信息
+case "$FIRST_LINE" in
+  "Merge "*|"Revert "*|"Revert \""*|"amend!"*) exit 0 ;;
+esac
+
+PATTERN='^\[[^]\[]{1,32}\]\[(feature|bug)\] .{1,}'
+if ! printf '%s' "$FIRST_LINE" | grep -Eq "$PATTERN"; then
+  echo ""
+  echo "提交被拒绝：提交信息不符合规范。"
+  echo "  正确格式: [姓名][feature/bug] 总结内容"
+  echo "  示例:     [zhangshuo][feature] 初始化项目并关联远程仓库"
+  echo ""
+  echo "当前提交信息: $FIRST_LINE"
+  echo ""
+  exit 1
+fi
+
+exit 0
