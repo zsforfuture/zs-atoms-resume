@@ -40,7 +40,7 @@ import type { Executor, ExecutorContext, StepResult } from "./types";
 const MAX_RETRY = 2;
 const MAX_FIX = 3;
 export const GATE_TIMEOUT_MS = Number(process.env.ATOMS_GATE_TIMEOUT_MS ?? 24 * 3600 * 1000);
-const RUN_STALE_MS = 5 * 60 * 1000;
+const RUN_STALE_MS = Number(process.env.ATOMS_RUN_STALE_MS ?? 5 * 60 * 1000);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
