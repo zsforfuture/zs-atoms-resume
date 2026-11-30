@@ -8,3 +8,5 @@ data/
 .DS_Store
 next-env.d.ts
 .idea/
+scripts/deploy/deploy.env
+tsconfig.tsbuildinfo
