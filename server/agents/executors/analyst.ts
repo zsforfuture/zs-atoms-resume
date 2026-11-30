@@ -1,6 +1,6 @@
 import { makePrd } from "../engine";
 import { getActiveLlm } from "../../llm/client";
-import { callLlm, ExecError } from "./helpers";
+import { callLlmStream, ExecError } from "./helpers";
 import type { Executor } from "../machine/types";
 
 /**
@@ -17,7 +17,8 @@ export const analystExecutor: Executor = {
 
     if (getActiveLlm()) {
       try {
-        const content = await callLlm(
+        ctx.stream.start({ type: "prd", title: `产品需求文档 · ${spec.appName}` });
+        const { content } = await callLlmStream(
           ctx.run.id,
           [
             {
@@ -27,7 +28,12 @@ export const analystExecutor: Executor = {
             },
             { role: "user", content: userContent },
           ],
-          { maxTokens: 1200, timeoutMs: 25_000 }
+          {
+            maxTokens: 1200,
+            timeoutMs: 25_000,
+            onText: (d) => ctx.stream.text(d),
+            onThinking: (d) => ctx.stream.thinking(d),
+          }
         );
         if (!content.includes("产品需求文档")) {
           throw new ExecError("LLM 输出未通过结构校验(缺少「产品需求文档」标题)");
@@ -37,18 +43,21 @@ export const analystExecutor: Executor = {
           summary: `需求分析完成:明确「${spec.appName}」的产品形态与 P0 功能,等待确认。`,
         };
       } catch (err) {
-        // 降级:结构校验失败(ExecError)交由状态机重试;调用失败则回退确定性规则引擎
-        if (err instanceof ExecError) throw err;
+        // 结构校验失败且本轮尚未自纠 → 状态机重试(带改进反馈);
+        // 已自纠或基础设施错误(网络/超时)→ 降级内置规则引擎,保证自动任务可交付
+        if (err instanceof ExecError && ctx.run.attempt < 1) throw err;
       }
     }
 
     // 降级:LLM 未配置或调用失败,回退确定性规则引擎
-    const fallback = makePrd(spec);
+    const fallbackContent = feedback ? `> 📝 用户反馈:${feedback}\n\n${makePrd(spec)}` : makePrd(spec);
+    ctx.stream.start({ type: "prd", title: `产品需求文档 · ${spec.appName}` });
+    ctx.stream.text(fallbackContent);
     return {
       artifact: {
         type: "prd",
         title: `产品需求文档 · ${spec.appName}`,
-        content: feedback ? `> 📝 用户反馈:${feedback}\n\n${fallback}` : fallback,
+        content: fallbackContent,
       },
       summary: `需求分析完成(LLM 未配置,已回退内置规则引擎):「${spec.appName}」,等待确认。`,
     };

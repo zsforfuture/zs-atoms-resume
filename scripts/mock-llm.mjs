@@ -125,15 +125,50 @@ const server = http.createServer((req, res) => {
     } else {
       content = PRD;
     }
-    console.log(`[mock] call#${callCount} role=${role}`);
+    console.log(`[mock] call#${callCount} role=${role} stream=${reqBody.stream === true}`);
 
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        model: reqBody.model || "mock-1",
-        choices: [{ message: { role: "assistant", content } }],
-      })
-    );
+    // 非流式:整段 JSON(旧行为,验证客户端兜底路径)
+    if (reqBody.stream !== true) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          model: reqBody.model || "mock-1",
+          choices: [{ message: { role: "assistant", content } }],
+        })
+      );
+      return;
+    }
+
+    // 流式:text/event-stream,正文约 20 字/5ms;
+    // reasoner 模型(如 deepseek-reasoner)先发 reasoning_content 块,验证思考通道。
+    const model = reqBody.model || "mock-1";
+    const reasoning = `模拟推理链:角色=${role} → 核对 system 约束 → 匹配模板 → 组织输出。`;
+    const isReasoner = /reasoner/i.test(model);
+    const chunks = [];
+    if (isReasoner) for (let i = 0; i < reasoning.length; i += 16) chunks.push({ r: reasoning.slice(i, i + 16) });
+    for (let i = 0; i < content.length; i += 20) chunks.push({ c: content.slice(i, i + 20) });
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    let idx = 0;
+    const timer = setInterval(() => {
+      if (idx >= chunks.length) {
+        clearInterval(timer);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      const ch = chunks[idx++];
+      const delta =
+        ch.r !== undefined
+          ? { reasoning_content: ch.r, content: "" }
+          : { content: ch.c };
+      res.write(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`);
+    }, 5);
   });
 });
 

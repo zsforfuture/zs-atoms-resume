@@ -3,26 +3,29 @@ import type {
   AppFile,
   Artifact,
   ArtifactType,
+  AutoTask,
+  AutoTaskLog,
   Checkpoint,
   Message,
   Project,
   ProjectStatus,
   Run,
   RunStatus,
+  TaskGroup,
 } from "@/lib/types";
 
 /** Repository 层:隔离 SQL,未来可平迁 Postgres 而不影响业务代码 */
 
-export function createProject(prompt: string, engine: "builtin" | "llm"): Project {
+export function createProject(prompt: string, engine: "builtin" | "llm", groupId: string | null = null): Project {
   const db = getDb();
   const id = uid();
   const slug = id.replace(/-/g, "").slice(0, 12);
   const name = prompt.trim().replace(/\s+/g, " ").slice(0, 24) || "未命名项目";
   const ts = now();
   db.prepare(
-    `INSERT INTO projects (id, name, prompt, slug, status, engine, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'building', ?, ?, ?)`
-  ).run(id, name, prompt, slug, engine, ts, ts);
+    `INSERT INTO projects (id, name, prompt, slug, status, engine, group_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'building', ?, ?, ?, ?)`
+  ).run(id, name, prompt, slug, engine, groupId, ts, ts);
   return getProject(id)!;
 }
 
@@ -314,4 +317,144 @@ export function getAppFileBySlug(slug: string, filePath = "index.html"): AppFile
       `SELECT f.* FROM app_files f JOIN projects p ON p.id = f.project_id WHERE p.slug = ? AND f.path = ?`
     )
     .get(slug, filePath) as AppFile | undefined;
+}
+
+// ---------- 历史分组:task_groups ----------
+
+export function createGroup(name: string): TaskGroup {
+  const group: TaskGroup = { id: uid(), name, created_at: now() };
+  getDb().prepare(`INSERT INTO task_groups (id, name, created_at) VALUES (?, ?, ?)`).run(group.id, name, group.created_at);
+  return group;
+}
+
+export function renameGroup(id: string, name: string): TaskGroup | undefined {
+  getDb().prepare(`UPDATE task_groups SET name = ? WHERE id = ?`).run(name, id);
+  return getGroup(id);
+}
+
+/** 删除分组:组内项目移回未分组(group_id 置 NULL) */
+export function deleteGroup(id: string) {
+  const db = getDb();
+  db.prepare(`UPDATE projects SET group_id = NULL, updated_at = ? WHERE group_id = ?`).run(now(), id);
+  db.prepare(`DELETE FROM task_groups WHERE id = ?`).run(id);
+}
+
+export function getGroup(id: string): TaskGroup | undefined {
+  return getDb().prepare(`SELECT * FROM task_groups WHERE id = ?`).get(id) as TaskGroup | undefined;
+}
+
+export function listGroups(): TaskGroup[] {
+  return getDb()
+    .prepare(`SELECT * FROM task_groups ORDER BY created_at ASC`)
+    .all() as unknown as TaskGroup[];
+}
+
+/** 移动项目到分组(未分组传 null) */
+export function setProjectGroup(projectId: string, groupId: string | null): Project | undefined {
+  getDb()
+    .prepare(`UPDATE projects SET group_id = ?, updated_at = ? WHERE id = ?`)
+    .run(groupId, now(), projectId);
+  return getProject(projectId);
+}
+
+/** 删除项目及其全部关联数据(messages/artifacts/app_files/runs/checkpoints 级联清理) */
+export function deleteProject(projectId: string) {
+  const db = getDb();
+  db.prepare(`DELETE FROM checkpoints WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)`).run(projectId);
+  db.prepare(`DELETE FROM runs WHERE project_id = ?`).run(projectId);
+  db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(projectId);
+  db.prepare(`DELETE FROM artifacts WHERE project_id = ?`).run(projectId);
+  db.prepare(`DELETE FROM app_files WHERE project_id = ?`).run(projectId);
+  db.prepare(`DELETE FROM projects WHERE id = ?`).run(projectId);
+}
+
+// ---------- 平台设置:app_settings ----------
+
+export function getSetting(key: string): string | undefined {
+  const row = getDb().prepare(`SELECT value FROM app_settings WHERE key = ?`).get(key) as { value: string } | undefined;
+  return row?.value;
+}
+
+export function setSetting(key: string, value: string) {
+  getDb()
+    .prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .run(key, value, now());
+}
+
+// ---------- 自动任务:auto_tasks / auto_task_logs ----------
+
+export function createAutoTask(prompt: string, frequencyMin: number, enabled = true): AutoTask {
+  const task: AutoTask = {
+    id: uid(),
+    prompt,
+    frequency_min: frequencyMin,
+    enabled: enabled ? 1 : 0,
+    last_run_at: null,
+    created_at: now(),
+  };
+  getDb()
+    .prepare(`INSERT INTO auto_tasks (id, prompt, frequency_min, enabled, last_run_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)`)
+    .run(task.id, prompt, frequencyMin, task.enabled, task.created_at);
+  return task;
+}
+
+export function getAutoTask(id: string): AutoTask | undefined {
+  return getDb().prepare(`SELECT * FROM auto_tasks WHERE id = ?`).get(id) as AutoTask | undefined;
+}
+
+export function listAutoTasks(): AutoTask[] {
+  return getDb().prepare(`SELECT * FROM auto_tasks ORDER BY created_at ASC`).all() as unknown as AutoTask[];
+}
+
+export function updateAutoTask(id: string, patch: Partial<Pick<AutoTask, "prompt" | "frequency_min" | "enabled" | "last_run_at">>): AutoTask | undefined {
+  const fields = Object.keys(patch);
+  if (!fields.length) return getAutoTask(id);
+  const sets = fields.map((f) => `${f} = ?`).join(", ");
+  getDb()
+    .prepare(`UPDATE auto_tasks SET ${sets} WHERE id = ?`)
+    .run(...(fields.map((f) => (patch as Record<string, unknown>)[f]) as (string | number)[]), id);
+  return getAutoTask(id);
+}
+
+/** 删除自动任务并级联清理其执行日志 */
+export function deleteAutoTask(id: string) {
+  const db = getDb();
+  db.prepare(`DELETE FROM auto_task_logs WHERE task_id = ?`).run(id);
+  db.prepare(`DELETE FROM auto_tasks WHERE id = ?`).run(id);
+}
+
+export function createAutoTaskLog(taskId: string, prompt: string, projectId: string | null = null): AutoTaskLog {
+  const log: AutoTaskLog = {
+    id: uid(),
+    task_id: taskId,
+    prompt,
+    status: "running",
+    project_id: projectId,
+    result: null,
+    error: null,
+    started_at: now(),
+    finished_at: null,
+  };
+  getDb()
+    .prepare(
+      `INSERT INTO auto_task_logs (id, task_id, prompt, status, project_id, result, error, started_at, finished_at)
+       VALUES (?, ?, ?, 'running', ?, NULL, NULL, ?, NULL)`
+    )
+    .run(log.id, taskId, prompt, projectId, log.started_at);
+  return log;
+}
+
+export function listAutoTaskLogs(limit = 50): AutoTaskLog[] {
+  return getDb()
+    .prepare(`SELECT * FROM auto_task_logs ORDER BY started_at DESC LIMIT ?`)
+    .all(limit) as unknown as AutoTaskLog[];
+}
+
+export function updateAutoTaskLog(id: string, patch: Partial<Pick<AutoTaskLog, "status" | "project_id" | "result" | "error" | "finished_at">>) {
+  getDb()
+    .prepare(`UPDATE auto_task_logs SET ${Object.keys(patch).map((f) => `${f} = ?`).join(", ")} WHERE id = ?`)
+    .run(...(Object.values(patch) as (string | null)[]), id);
 }

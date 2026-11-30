@@ -1,6 +1,6 @@
 import { reviewCode, runChecks } from "../engine";
 import { getActiveLlm } from "../../llm/client";
-import { callLlm, ExecError, extractJson } from "./helpers";
+import { callLlmStream, ExecError, extractJson } from "./helpers";
 import type { Executor } from "../machine/types";
 
 interface LlmVerdict {
@@ -18,12 +18,18 @@ export const qaExecutor: Executor = {
 
     // 静态检查未过:直接驳回(失败清单注入工程师),不消耗 LLM 调用
     if (staticFailures.length) {
+      const staticReport = reviewCode(spec, ctx.files);
+      ctx.stream.start({ type: "review", title: `质量检查报告 · ${spec.appName}` });
+      ctx.stream.text(staticReport);
       return {
-        artifact: { type: "review", title: `质量检查报告 · ${spec.appName}`, content: reviewCode(spec, ctx.files) },
+        artifact: { type: "review", title: `质量检查报告 · ${spec.appName}`, content: staticReport },
         summary: `质检发现 ${staticFailures.length} 项风险(${checks.filter((c) => !c.ok).map((f) => f.name).join("、")}),驳回工程师修复。`,
         qa: { passed: false, failures: staticFailures },
       };
     }
+
+    // 提前开卡:LLM 语义审查期间仅思考通道有进度,结论并入报告后一次性推送
+    ctx.stream.start({ type: "review", title: `质量检查报告 · ${spec.appName}` });
 
     // 静态全过 → LLM 语义审查(功能是否覆盖需求/交互是否可用)
     let verdict: LlmVerdict | null = null;
@@ -31,7 +37,7 @@ export const qaExecutor: Executor = {
       const appTsx = ctx.files.find((f) => f.path === "src/App.tsx")?.content ?? "";
       const fileList = ctx.files.map((f) => f.path).join("\n");
       try {
-        const raw = await callLlm(
+        const raw = await callLlmStream(
           ctx.run.id,
           [
             {
@@ -44,9 +50,14 @@ export const qaExecutor: Executor = {
               content: `需求:${spec.prompt}\n核心功能:\n${spec.features.map((f) => `- ${f}`).join("\n")}\n\n文件清单:\n${fileList}\n\nsrc/App.tsx:\n${appTsx.slice(0, 4000)}`,
             },
           ],
-          { maxTokens: 600, timeoutMs: 25_000 }
+          {
+            maxTokens: 600,
+            timeoutMs: 25_000,
+            // JSON 结论不过正文通道,仅透传思考
+            onThinking: (d) => ctx.stream.thinking(d),
+          }
         );
-        const parsed = extractJson(raw) as Partial<LlmVerdict> | null;
+        const parsed = extractJson(raw.content) as Partial<LlmVerdict> | null;
         if (typeof parsed?.passed !== "boolean" || !Array.isArray(parsed.issues)) {
           throw new ExecError("LLM 质检输出未通过结构校验(JSON 结论缺失)");
         }
@@ -62,11 +73,13 @@ export const qaExecutor: Executor = {
     const appendix = verdict
       ? `\n\n## LLM 语义审查\n结论:${passed ? "通过 ✅" : "驳回 ⚠️"}${failures.length ? `\n${failures.map((i) => `- ${i}`).join("\n")}` : "\n功能覆盖与交互逻辑未发现确定性问题。"}`
       : "";
+    const report = reviewCode(spec, ctx.files) + appendix;
+    ctx.stream.text(report);
     return {
       artifact: {
         type: "review",
         title: `质量检查报告 · ${spec.appName}`,
-        content: reviewCode(spec, ctx.files) + appendix,
+        content: report,
       },
       summary: passed
         ? `质检通过 ${checks.length}/${checks.length} 项静态检查${verdict ? " + LLM 语义审查" : ""},应用已具备交付条件。`

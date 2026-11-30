@@ -1,6 +1,6 @@
 import { makeDesign } from "../engine";
 import { getActiveLlm } from "../../llm/client";
-import { callLlm, ExecError } from "./helpers";
+import { callLlmStream, ExecError } from "./helpers";
 import type { Executor } from "../machine/types";
 
 /** 产品经理:LLM 规划功能与页面(引用上游 PRD 摘要),校验失败重试,调用失败降级规则引擎 */
@@ -12,7 +12,8 @@ export const pmExecutor: Executor = {
 
     if (getActiveLlm()) {
       try {
-        const content = await callLlm(
+        ctx.stream.start({ type: "design", title: `设计方案 · ${spec.appName}` });
+        const { content } = await callLlmStream(
           ctx.run.id,
           [
             {
@@ -25,7 +26,12 @@ export const pmExecutor: Executor = {
               content: `应用:${spec.appName}(${spec.tagline})\n主色:${spec.accentName} ${spec.accent}\n需求:${spec.prompt}\n\nPRD 摘要:\n${prd.slice(0, 1500)}${feedback ? `\n\n修订意见:${feedback}` : ""}`,
             },
           ],
-          { maxTokens: 1200, timeoutMs: 25_000 }
+          {
+            maxTokens: 1200,
+            timeoutMs: 25_000,
+            onText: (d) => ctx.stream.text(d),
+            onThinking: (d) => ctx.stream.thinking(d),
+          }
         );
         if (!content.includes("设计方案")) {
           throw new ExecError("LLM 设计输出未通过结构校验(缺少「设计方案」标题)");
@@ -35,17 +41,21 @@ export const pmExecutor: Executor = {
           summary: `设计方案就绪(LLM):${spec.features.length} 项 P0 功能已排定,等待架构师拆解。`,
         };
       } catch (err) {
-        if (err instanceof ExecError) throw err;
+        // 结构校验失败且本轮尚未自纠 → 状态机重试(带改进反馈);
+        // 已自纠或基础设施错误(网络/超时)→ 降级内置规则引擎,保证自动任务可交付
+        if (err instanceof ExecError && ctx.run.attempt < 1) throw err;
       }
     }
 
     // 降级:LLM 未配置或调用失败,回退确定性规则引擎
-    const design = makeDesign(spec);
+    const fallbackContent = feedback ? `> 📝 修订意见:${feedback}\n\n${makeDesign(spec)}` : makeDesign(spec);
+    ctx.stream.start({ type: "design", title: `设计方案 · ${spec.appName}` });
+    ctx.stream.text(fallbackContent);
     return {
       artifact: {
         type: "design",
         title: `设计方案 · ${spec.appName}`,
-        content: feedback ? `> 📝 修订意见:${feedback}\n\n${design}` : design,
+        content: fallbackContent,
       },
       summary: `设计方案就绪:主色 ${spec.accentName},${spec.features.length} 项 P0 功能已排定。`,
     };

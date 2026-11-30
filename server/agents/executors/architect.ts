@@ -1,6 +1,6 @@
 import { generateCode, makeArchitecture } from "../engine";
 import { getActiveLlm } from "../../llm/client";
-import { callLlm, ExecError } from "./helpers";
+import { callLlmStream, ExecError } from "./helpers";
 import type { Executor } from "../machine/types";
 
 /**
@@ -22,7 +22,8 @@ export const architectExecutor: Executor = {
 
     if (getActiveLlm()) {
       try {
-        const content = await callLlm(
+        ctx.stream.start({ type: "architecture", title: `技术方案 · ${spec.appName}` });
+        const { content } = await callLlmStream(
           ctx.run.id,
           [
             {
@@ -35,31 +36,42 @@ export const architectExecutor: Executor = {
               content: `应用:${spec.appName}\n主色:${spec.accent}\n需求:${spec.prompt}\n\nPRD 摘要:\n${prd.slice(0, 1000)}\n\n设计摘要:\n${design.slice(0, 1000)}${feedback ? `\n\n修订意见:${feedback}` : ""}`,
             },
           ],
-          { maxTokens: 1500, timeoutMs: 30_000 }
+          {
+            maxTokens: 1500,
+            timeoutMs: 30_000,
+            onText: (d) => ctx.stream.text(d),
+            onThinking: (d) => ctx.stream.thinking(d),
+          }
         );
         const plan = extractComponentPlan(content);
         if (!content.includes("技术方案") || !plan.includes("src/App.tsx")) {
-          throw new ExecError("LLM 架构输出未通过结构校验(缺少标题或 File Tree Plan 根组件)");
+          throw new ExecError("LLM 架构输出未通过结构校验(缺少「技术方案」标题或 File Tree Plan 未含 src/App.tsx,请逐行列出组件源码路径)");
         }
         return {
           artifact: { type: "architecture", title: `技术方案 · ${spec.appName}`, content },
           summary: `技术方案确定(LLM):组件树共 ${plan.length} 个源码文件,工程壳由脚手架统一组装,等待确认。`,
         };
       } catch (err) {
-        if (err instanceof ExecError) throw err;
+        // 结构校验失败且本轮尚未自纠 → 抛给状态机重试(带改进反馈);
+        // 已自纠(attempt≥1)或基础设施错误(网络/超时)→ 降级内置规则引擎,保证自动任务可交付
+        if (err instanceof ExecError && ctx.run.attempt < 1) throw err;
       }
     }
 
     // 降级:确定性规则引擎(预生成工程文件集以引用其结构)
-    const files = generateCode(spec);
-    const arch = makeArchitecture(spec, files);
+    const fallbackFiles = generateCode(spec);
+    const fallbackContent = feedback
+      ? `> 📝 修订意见:${feedback}\n\n${makeArchitecture(spec, fallbackFiles)}`
+      : makeArchitecture(spec, fallbackFiles);
+    ctx.stream.start({ type: "architecture", title: `技术方案 · ${spec.appName}` });
+    ctx.stream.text(fallbackContent);
     return {
       artifact: {
         type: "architecture",
         title: `技术方案 · ${spec.appName}`,
-        content: feedback ? `> 📝 修订意见:${feedback}\n\n${arch}` : arch,
+        content: fallbackContent,
       },
-      summary: `技术方案确定:React + TSX 工程共规划 ${files.length} 个文件,双模式预览,等待确认。`,
+      summary: `技术方案确定(LLM 输出不稳定,已降级规则引擎):React + TSX 工程共规划 ${fallbackFiles.length} 个文件,双模式预览,等待确认。`,
     };
   },
 };

@@ -1,7 +1,7 @@
 import { generateCode } from "../engine";
 import { scaffold } from "../engine/templates/scaffold";
 import { getActiveLlm } from "../../llm/client";
-import { callLlm, ExecError, extractJson } from "./helpers";
+import { callLlmStream, ExecError, extractJson } from "./helpers";
 import { extractComponentPlan } from "./architect";
 import type { Executor, ExecutorContext } from "../machine/types";
 
@@ -37,7 +37,7 @@ async function llmCode(ctx: ExecutorContext, base: CodeFile[]): Promise<CodeFile
         .slice(0, 6000)}`
     : "";
 
-  const raw = await callLlm(
+  const raw = await callLlmStream(
     ctx.run.id,
     [
       {
@@ -50,9 +50,14 @@ async function llmCode(ctx: ExecutorContext, base: CodeFile[]): Promise<CodeFile
         content: `应用:${spec.appName}(${spec.tagline})\n主色:${spec.accentName} ${spec.accent}\n需求:${spec.prompt}\n核心功能:\n${spec.features.map((f) => `- ${f}`).join("\n")}\n\n文件清单(需全部覆盖):\n${manifest}${feedback ? `\n\n修改意见:${feedback}` : ""}${current}`,
       },
     ],
-    { maxTokens: 8000, timeoutMs: 90_000 }
+    {
+      maxTokens: 8000,
+      timeoutMs: 90_000,
+      // JSON 文件集不过正文通道(避免与最终 src/App.tsx 产物混淆),仅透传思考
+      onThinking: (d) => ctx.stream.thinking(d),
+    }
   );
-  const parsed = extractJson(raw) as { files?: CodeFile[] } | null;
+  const parsed = extractJson(raw.content) as { files?: CodeFile[] } | null;
   if (!parsed?.files?.length || !parsed.files.every((f) => f.path && typeof f.content === "string" && f.content.trim())) {
     throw new ExecError("LLM 代码输出未通过结构校验(JSON 文件清单缺失或为空)");
   }
@@ -70,6 +75,9 @@ export const engineerExecutor: Executor = {
     const base: CodeFile[] = ctx.feedback
       ? ctx.files.map((f) => ({ path: f.path, content: f.content }))
       : generateCode(ctx.spec);
+
+    // 提前开卡:LLM 生成期间仅思考通道有进度,产出后按块推送 src/App.tsx
+    ctx.stream.start({ type: "code", title: "src/App.tsx" });
 
     let files = base;
     let usedLlm = false;
@@ -92,11 +100,14 @@ export const engineerExecutor: Executor = {
     }
 
     const appTsx = files.find((f) => f.path === "src/App.tsx");
+    const code = appTsx?.content ?? "";
+    // 代码体分块推流(400 字/块,一次性冲刷,保持逐行可读)
+    for (let i = 0; i < code.length; i += 400) ctx.stream.text(code.slice(i, i + 400));
     return {
       artifact: {
         type: "code",
         title: "src/App.tsx",
-        content: appTsx?.content ?? "",
+        content: code,
       },
       summary: `编码完成${usedLlm ? "(LLM)" : ""}:${files.length} 个文件共 ${files.reduce((n, f) => n + f.content.split("\n").length, 0)} 行。`,
       files,

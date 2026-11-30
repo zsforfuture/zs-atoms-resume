@@ -1,7 +1,7 @@
 import type { ArtifactType, MachineState } from "@/lib/types";
 import type { Executor, ExecutorContext } from "./types";
 import { getActiveLlm } from "../../llm/client";
-import { callLlm, ExecError } from "../executors/helpers";
+import { callLlmStream, ExecError } from "../executors/helpers";
 
 /**
  * 项目总管(Supervisor):编排计划、门控仲裁、失败决策。
@@ -60,7 +60,8 @@ export const supervisorExecutor: Executor = {
 
     if (getActiveLlm()) {
       try {
-        const content = await callLlm(
+        ctx.stream.start({ type: "plan", title: `执行计划 · ${ctx.spec.appName}` });
+        const { content } = await callLlmStream(
           ctx.run.id,
           [
             {
@@ -73,7 +74,12 @@ export const supervisorExecutor: Executor = {
               content: `需求:${ctx.spec.prompt}\n应用名:${ctx.spec.appName}\n模式:${incremental ? "增量修订(历史已有生效产物)" : "全新构建"}${ctx.feedback ? `\n修订意见:${ctx.feedback}` : ""}`,
             },
           ],
-          { maxTokens: 1000, timeoutMs: 25_000 }
+          {
+            maxTokens: 1000,
+            timeoutMs: 25_000,
+            onText: (d) => ctx.stream.text(d),
+            onThinking: (d) => ctx.stream.thinking(d),
+          }
         );
         if (!content.includes("执行计划") || !content.includes("analyzing") || !content.includes("reviewing")) {
           throw new ExecError("LLM 计划未通过结构校验(缺少标题或 SOP 环节)");
@@ -85,11 +91,18 @@ export const supervisorExecutor: Executor = {
       }
     }
 
+    // 确定性计划:同样经现场流一次性输出(LLM 路径已由上方 start + 流式推送)
+    const fallback = plan ?? makePlanText(ctx);
+    if (!plan) {
+      ctx.stream.start({ type: "plan", title: `执行计划 · ${ctx.spec.appName}` });
+      ctx.stream.text(fallback);
+    }
+
     return {
       artifact: {
         type: "plan" as ArtifactType,
         title: `执行计划 · ${ctx.spec.appName}`,
-        content: plan ?? makePlanText(ctx),
+        content: fallback,
       },
       summary: plan
         ? `总管(LLM)已制定执行计划:${SOP_STATE_ORDER.length} 个环节、3 个确认门,现在开工。`

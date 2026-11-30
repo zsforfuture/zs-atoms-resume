@@ -62,6 +62,52 @@ export interface Project {
   engine: "builtin" | "llm";
   created_at: string;
   updated_at: string;
+  /** 所属历史分组(未分组为 null) */
+  group_id: string | null;
+}
+
+/** 历史任务分组 */
+export interface TaskGroup {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
+/** 自动任务设置(演示版仅持久化配置,无后台调度) */
+export interface AutoTaskSettings {
+  enabled: boolean;
+  frequency: "6h" | "daily" | "weekly";
+  /** 最近一次修改时间(仅展示用) */
+  updated_at: string;
+}
+
+/** 每个 Agent 已安装的 Skill 集合 */
+export type AgentSkillMap = Partial<Record<AgentRole, string[]>>;
+
+/** 自动任务(定时用提示词驱动 AI 团队) */
+export interface AutoTask {
+  id: string;
+  prompt: string;
+  /** 执行间隔(分钟) */
+  frequency_min: number;
+  enabled: number;
+  last_run_at: string | null;
+  created_at: string;
+}
+
+export type AutoTaskLogStatus = "running" | "success" | "error";
+
+/** 自动任务执行日志 */
+export interface AutoTaskLog {
+  id: string;
+  task_id: string;
+  prompt: string;
+  status: AutoTaskLogStatus;
+  project_id: string | null;
+  result: string | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
 }
 
 export interface Message {
@@ -115,6 +161,22 @@ export const AGENTS: Record<
 
 export const PIPELINE_ORDER: AgentRole[] = ["analyst", "pm", "architect", "engineer", "qa"];
 
+/**
+ * 现场流:一个正在生成中的步骤(非持久化)。
+ * 流式期间仅存在于前端内存,成功后由 step_end(ok) 携带的真实 Artifact 替代。
+ */
+export interface LiveStep {
+  /** 合成流 ID:`${runId}:${state}:${attempt}`,非 artifact 行 ID */
+  id: string;
+  role: AgentRole;
+  type: ArtifactType;
+  title: string;
+  /** 正文累积(SSE step_delta 逐 token 追加) */
+  content: string;
+  /** 思考过程累积(灰色折叠区,刷新即失) */
+  thinking: string;
+}
+
 /** SSE 事件协议 */
 export type ServerEvent =
   | { kind: "status"; status: ProjectStatus; currentAgent?: AgentRole | null }
@@ -130,4 +192,8 @@ export type ServerEvent =
   | { kind: "gate"; phase: GateId; artifact?: Artifact }
   | { kind: "retry"; role: AgentRole; attempt: number; reason: string }
   | { kind: "rollback"; fromState: MachineState; toState: MachineState; reason: string }
-  | { kind: "resumed"; reason?: string };
+  | { kind: "resumed"; reason?: string }
+  /** 现场流(非持久化):步骤开始 → 逐 delta 推送正文/思考 → 结束(成功携带已落库 Artifact) */
+  | { kind: "step_start"; id: string; runId: string; role: AgentRole; state: MachineState; attempt: number; type: ArtifactType; title: string }
+  | { kind: "step_delta"; id: string; channel: "text" | "thinking"; delta: string }
+  | { kind: "step_end"; id: string; ok: boolean; artifact?: Artifact; reason?: string };

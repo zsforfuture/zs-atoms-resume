@@ -1,5 +1,5 @@
-import { chat } from "../../llm/client";
-import type { ChatMessage } from "../../llm/client";
+import { chatStream } from "../../llm/client";
+import type { ChatMessage, ChatStreamResult } from "../../llm/client";
 
 /**
  * 执行器公共设施:
@@ -28,15 +28,18 @@ export function llmCallsUsed(runId: string): number {
   return llmCalls.get(runId) ?? 0;
 }
 
-/** 带预算的统一 LLM 调用:超限抛 ExecError(不可恢复,升级人工) */
-export async function callLlm(runId: string, messages: ChatMessage[], opts?: Parameters<typeof chat>[1]): Promise<string> {
+/** 带预算的流式 LLM 调用:onText/onThinking 实时吐字,结构校验仍在返回的全文上执行 */
+export async function callLlmStream(
+  runId: string,
+  messages: ChatMessage[],
+  opts?: Parameters<typeof chatStream>[1]
+): Promise<ChatStreamResult> {
   const used = llmCalls.get(runId) ?? 0;
   if (used >= MAX_LLM_CALLS) {
     throw new ExecError(`本轮 LLM 调用已达预算上限(${MAX_LLM_CALLS} 次),为控制成本任务终止`);
   }
   llmCalls.set(runId, used + 1);
-  const result = await chat(messages, opts);
-  return result.content;
+  return chatStream(messages, opts);
 }
 
 /** 从 LLM 输出中抽取首个 JSON 代码块或花括号片段,失败返回 null */

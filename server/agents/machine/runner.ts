@@ -18,7 +18,7 @@ import {
   setProjectStatus,
   updateRun,
 } from "../../repo";
-import type { AgentRole, Artifact, GateId, MachineState, Message, Run } from "@/lib/types";
+import type { AgentRole, Artifact, ArtifactType, GateId, MachineState, Message, Run, ServerEvent } from "@/lib/types";
 import { analystExecutor } from "../executors/analyst";
 import { pmExecutor } from "../executors/pm";
 import { architectExecutor } from "../executors/architect";
@@ -28,7 +28,8 @@ import { supervisorExecutor } from "./supervisor";
 import { captureCheckpoint, restoreCheckpoint } from "./checkpoint";
 import { rollbackToPrevious } from "./rollback";
 import { resetLlmBudget } from "../executors/helpers";
-import type { Executor, ExecutorContext, StepResult } from "./types";
+import { applySkillEffects } from "../../skillHooks";
+import type { Executor, ExecutorContext, StepResult, StepStream } from "./types";
 
 /**
  * 状态机 runner:读状态 → 查执行器 → 执行 → 产物落库 → 状态迁移(每次迁移落库,可恢复)。
@@ -41,8 +42,6 @@ const MAX_RETRY = 2;
 const MAX_FIX = 3;
 export const GATE_TIMEOUT_MS = Number(process.env.ATOMS_GATE_TIMEOUT_MS ?? 24 * 3600 * 1000);
 const RUN_STALE_MS = Number(process.env.ATOMS_RUN_STALE_MS ?? 5 * 60 * 1000);
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** 有执行器、且进入前需落检查点的状态 */
 const EXEC_STATES = new Set<MachineState>([
@@ -99,6 +98,9 @@ export const GATE_LABEL: Record<GateId, string> = {
 const feedbackByRun = new Map<string, string>();
 const loops = new Map<string, Promise<void>>();
 
+/** 自动任务项目:确认门自动通过(由 autoScheduler 在项目创建时登记,完成后清理) */
+export const autoConfirmProjects = new Set<string>();
+
 function setFeedback(runId: string, feedback: string) {
   feedbackByRun.set(runId, feedback);
 }
@@ -114,7 +116,8 @@ function buildSpecForRun(projectId: string): AppSpec {
   return buildSpec(latest.content, base);
 }
 
-function buildCtx(run: Run): ExecutorContext {
+/** 现场流由 executeStep 注入,此处不构造(保持 Omit 避免漏传) */
+function buildCtx(run: Run): Omit<ExecutorContext, "stream"> {
   const project = getProject(run.project_id)!;
   return {
     project,
@@ -137,39 +140,76 @@ function transitionTo(runId: string, to: MachineState, opts: { gate?: GateId | n
   setProjectStatus(run.project_id, "building");
 }
 
-// ---------- 步骤执行(重试/失败递进) ----------
+// ---------- 现场流(非持久化推流)→ 成功后由 commit 一次性落库 ----------
 
-async function publishArtifact(
-  projectId: string,
-  run: Run,
-  executor: Executor,
-  artifact: { type: Artifact["type"]; title: string; content: string }
-): Promise<Artifact | undefined> {
-  const row = createArtifactVersion(projectId, executor.role, artifact.type, artifact.title, run.id);
-  publish(projectId, { kind: "artifact_start", artifact: row });
-  if (artifact.content) {
-    // 分块推送维持流式观感(与旧 pipeline 节奏一致)
-    const chunkSize = artifact.type === "code" ? 400 : 60;
-    const interval = artifact.type === "code" ? 8 : 30;
-    for (let i = 0; i < artifact.content.length; i += chunkSize) {
-      const delta = artifact.content.slice(i, i + chunkSize);
-      await sleep(interval);
-      if (getRun(run.id)?.status !== "active") return row; // 已取消/终止,停止推送
-      appendArtifactContent(row.id, delta);
-      publish(projectId, { kind: "artifact_delta", id: row.id, delta });
-    }
-  }
-  publish(projectId, { kind: "artifact_done", id: row.id });
-  return row;
+/** 思考过程 SSE 累积上限(防推理模型超长输出洪泛,超出截断) */
+const THINKING_CAP = 12_000;
+
+/**
+ * 现场流工厂:步骤执行期间 text/thinking 只推 SSE 不写 DB;
+ * commit 一次性 createArtifactVersion + 全文写入并发布 step_end(ok),
+ * abort 发布 step_end(!ok) 且零 DB 残留(结构校验失败自纠重试时走此路径)。
+ */
+function createStepStream(projectId: string, run: Run, role: AgentRole): StepStream {
+  let stepId: string | null = null;
+  let meta: { type: ArtifactType; title: string } | null = null;
+  let thinkingLen = 0;
+
+  const running = () => getRun(run.id)?.status === "active";
+  /** run 被取消/终止后停止推送(沿用旧 publishArtifact 的取消语义) */
+  const emit = (event: ServerEvent) => {
+    if (running()) publish(projectId, event);
+  };
+  const synthId = () => stepId ?? `${run.id}:${run.state}:${run.attempt}`;
+
+  return {
+    start(m) {
+      const fresh = getRun(run.id);
+      if (!fresh || fresh.status !== "active") return;
+      meta = m;
+      stepId = `${fresh.id}:${fresh.state}:${fresh.attempt}`;
+      emit({
+        kind: "step_start",
+        id: stepId,
+        runId: fresh.id,
+        role,
+        state: fresh.state,
+        attempt: fresh.attempt,
+        type: m.type,
+        title: m.title,
+      });
+    },
+    text(delta) {
+      if (!stepId || !delta) return;
+      emit({ kind: "step_delta", id: stepId, channel: "text", delta });
+    },
+    thinking(delta) {
+      if (!stepId || !delta || thinkingLen >= THINKING_CAP) return;
+      const room = THINKING_CAP - thinkingLen;
+      const chunk = delta.length > room ? delta.slice(0, room) + "\n…(思考过程过长,已截断)" : delta;
+      thinkingLen += chunk.length;
+      emit({ kind: "step_delta", id: stepId, channel: "thinking", delta: chunk });
+    },
+    commit(content) {
+      if (!meta) throw new Error("stream.commit 必须在 stream.start 之后调用");
+      const row = createArtifactVersion(projectId, role, meta.type, meta.title, run.id);
+      appendArtifactContent(row.id, content);
+      const artifact: Artifact = { ...row, content };
+      publish(projectId, { kind: "step_end", id: synthId(), ok: true, artifact });
+      return artifact;
+    },
+    abort(reason) {
+      publish(projectId, { kind: "step_end", id: synthId(), ok: false, reason });
+      stepId = null;
+      meta = null;
+      thinkingLen = 0;
+    },
+  };
 }
 
-async function onStepSuccess(run: Run, executor: Executor, result: StepResult): Promise<void> {
+async function onStepSuccess(run: Run, executor: Executor, result: StepResult, artifact?: Artifact): Promise<void> {
   const projectId = run.project_id;
 
-  let artifact: Artifact | undefined;
-  if (result.artifact) {
-    artifact = await publishArtifact(projectId, run, executor, result.artifact);
-  }
   if (result.files?.length) {
     const saved = saveAppFiles(projectId, result.files.map((f) => ({ path: f.path, content: f.content })));
     publish(projectId, { kind: "files", files: saved });
@@ -211,6 +251,13 @@ async function onStepSuccess(run: Run, executor: Executor, result: StepResult): 
 }
 
 function enterGate(run: Run, gate: GateId, artifact?: Artifact) {
+  // 自动任务模式:确认门自动通过,不等待人工
+  if (autoConfirmProjects.has(run.project_id)) {
+    const note = addMessage(run.project_id, "system", `🤖 自动任务模式:「${GATE_LABEL[gate]}」已自动确认,团队继续推进。`, null, run.id);
+    publish(run.project_id, { kind: "message", message: note });
+    transitionTo(run.id, GATE_NEXT[gate]);
+    return;
+  }
   transitionTo(run.id, "awaiting_confirm", { gate });
   publish(run.project_id, { kind: "gate", phase: gate, artifact });
   const msg = addMessage(run.project_id, "system", `⏸️ 团队已产出「${GATE_LABEL[gate]}」,等待你的确认(通过 / 驳回)。`, null, run.id);
@@ -242,13 +289,23 @@ async function executeStep(run: Run): Promise<void> {
     updateRun(run.id, { attempt });
     publish(run.project_id, { kind: "status", status: "building", currentAgent: executor.role });
 
-    const ctx = buildCtx(fresh);
+    const stream = createStepStream(run.project_id, fresh, executor.role);
+    const ctx: ExecutorContext = { ...buildCtx(fresh), stream };
     try {
-      const result = await executor.run(ctx);
-      await onStepSuccess(fresh, executor, result);
+      const raw = await executor.run(ctx);
+      // 执行后应用该 Agent 已安装的 Skill(产物追加章节 / 追加文件)
+      const { result, applied } = applySkillEffects(executor.role, raw, ctx);
+      if (applied.length) {
+        const msg = addMessage(run.project_id, "system", `🧩 技能已生效:${applied.join("、")}`, executor.role, run.id);
+        publish(run.project_id, { kind: "message", message: msg });
+      }
+      // 步骤成功:现场流一次性落库(无产物步骤跳过)
+      const artifact = result.artifact ? stream.commit(result.artifact.content) : undefined;
+      await onStepSuccess(fresh, executor, result, artifact);
       return;
     } catch (err) {
       const reason = err instanceof Error ? err.message || String(err) : String(err);
+      stream.abort(reason);
       if (attempt <= MAX_RETRY) {
         // 自纠:失败信息注入下一轮(model-driven adaptation)
         setFeedback(run.id, reason);
@@ -268,6 +325,7 @@ async function executeStep(run: Run): Promise<void> {
 function escalateError(run: Run, detail: string) {
   updateRun(run.id, { status: "error", state: "error", gate: null, gate_at: null });
   feedbackByRun.delete(run.id);
+  autoConfirmProjects.delete(run.project_id);
   resetLlmBudget(run.id);
   const project = getProject(run.project_id);
   if (!project) return;
@@ -281,6 +339,7 @@ function escalateError(run: Run, detail: string) {
 function finalizeDone(run: Run) {
   updateRun(run.id, { status: "done", state: "done", gate: null, gate_at: null });
   feedbackByRun.delete(run.id);
+  autoConfirmProjects.delete(run.project_id);
   resetLlmBudget(run.id);
   const project = getProject(run.project_id);
   if (!project) return;

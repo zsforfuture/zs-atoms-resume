@@ -17,6 +17,23 @@ export interface StepResult {
   files?: { path: string; content: string }[];
 }
 
+/**
+ * 现场流(非持久化):步骤执行期间把正文/思考逐块推给前端,
+ * 成功前不落库 —— commit 一次性写入 artifact 行,abort 零残留。
+ */
+export interface StepStream {
+  /** 开始一条现场流(必须在任何 text/thinking 之前调用) */
+  start(meta: { type: ArtifactType; title: string }): void;
+  /** 推送正文增量 */
+  text(delta: string): void;
+  /** 推送思考增量(客户端灰色折叠区) */
+  thinking(delta: string): void;
+  /** 步骤成功后落库并发布 step_end(ok):createArtifactVersion + 全文一次性写入 */
+  commit(content: string): Artifact;
+  /** 失败/自纠重试:发布 step_end(!ok),无 DB 残留 */
+  abort(reason: string): void;
+}
+
 export interface ExecutorContext {
   project: Project;
   run: Run;
@@ -25,6 +42,8 @@ export interface ExecutorContext {
   feedback: string | null;
   artifacts: Artifact[];
   files: AppFile[];
+  /** 现场流通道(每步由 runner 注入;执行器先 start 再喂 text/thinking) */
+  stream: StepStream;
 }
 
 export interface Executor {

@@ -81,6 +81,31 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id, seq);
+CREATE TABLE IF NOT EXISTS task_groups (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_tasks (
+  id TEXT PRIMARY KEY,
+  prompt TEXT NOT NULL,
+  frequency_min INTEGER NOT NULL DEFAULT 60,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_run_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_task_logs (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  project_id TEXT,
+  result TEXT,
+  error TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_auto_logs_task ON auto_task_logs(task_id, started_at);
 `;
 
 /** 旧库补列:CREATE TABLE IF NOT EXISTS 不会修改已存在的表,需逐列 ALTER(幂等) */
@@ -92,6 +117,7 @@ function migrateColumns(db: DatabaseSync) {
   if (!artifactCols.includes("superseded")) db.exec(`ALTER TABLE artifacts ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0`);
   if (!artifactCols.includes("run_id")) db.exec(`ALTER TABLE artifacts ADD COLUMN run_id TEXT`);
   if (!cols("messages").includes("run_id")) db.exec(`ALTER TABLE messages ADD COLUMN run_id TEXT`);
+  if (!cols("projects").includes("group_id")) db.exec(`ALTER TABLE projects ADD COLUMN group_id TEXT`);
 }
 
 function createDb(): DatabaseSync {
@@ -108,7 +134,7 @@ function createDb(): DatabaseSync {
 const globalForDb = globalThis as unknown as { __atomsDb?: DatabaseSync; __atomsSchemaV?: number };
 
 // 修改 SCHEMA 后递增版本号:dev 热重载或进程升级时自动补齐新表(IF NOT EXISTS 幂等)
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 6;
 
 export function getDb(): DatabaseSync {
   if (!globalForDb.__atomsDb) {

@@ -5,7 +5,9 @@
   "type": "module",
   "description": "Atoms Demo — 多智能体驱动的应用生成平台(ROOT 全栈笔试)",
   "scripts": {
+    "predev": "sh scripts/dev-clean.sh",
     "dev": "next dev",
+    "dev:fresh": "rm -rf .next && npm run dev",
     "build": "next build",
     "start": "next start",
     "verify:preview": "node --no-experimental-webstorage --experimental-strip-types scripts/verify-preview.mjs"
