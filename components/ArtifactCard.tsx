@@ -4,10 +4,23 @@ import { useEffect, useRef, useState } from "react";
 import type { AgentRole, Artifact } from "@/lib/types";
 import { AGENTS } from "@/lib/types";
 
-export default function ArtifactCard({ artifact, streaming }: { artifact: Artifact; streaming: boolean }) {
+export default function ArtifactCard({
+  artifact,
+  streaming,
+  thinking,
+  thinkingStreaming,
+}: {
+  artifact: Artifact;
+  streaming: boolean;
+  /** 思考过程(会话级,默认折叠灰显;未提供则不渲染该区块) */
+  thinking?: string;
+  thinkingStreaming?: boolean;
+}) {
   const agent = AGENTS[artifact.agent_role as AgentRole];
   const [open, setOpen] = useState(artifact.type !== "code");
+  const [thinkingOpen, setThinkingOpen] = useState(false);
   const bodyRef = useRef<HTMLPreElement>(null);
+  const thinkingRef = useRef<HTMLDivElement>(null);
   const isCode = artifact.type === "code";
 
   useEffect(() => {
@@ -18,8 +31,19 @@ export default function ArtifactCard({ artifact, streaming }: { artifact: Artifa
     if (isCode && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
   }, [artifact.content, isCode]);
 
+  useEffect(() => {
+    if (thinkingOpen && thinkingStreaming && thinkingRef.current) {
+      thinkingRef.current.scrollTop = thinkingRef.current.scrollHeight;
+    }
+  }, [thinking, thinkingOpen, thinkingStreaming]);
+
+  const showThinking = thinking !== undefined && (thinking.length > 0 || thinkingStreaming);
+
   return (
-    <div className="fade-up overflow-hidden rounded-2xl border border-ink-300/40 bg-white shadow-sm">
+    <div
+      className="fade-up overflow-hidden rounded-2xl border border-ink-300/40 bg-white shadow-sm"
+      style={{ borderLeft: `3px solid ${agent?.color ?? "#94a3b8"}` }}
+    >
       <div className="flex items-center gap-3 px-4 py-3">
         <span
           className="flex h-9 w-9 flex-none items-center justify-center rounded-xl text-lg"
@@ -55,6 +79,33 @@ export default function ArtifactCard({ artifact, streaming }: { artifact: Artifa
           {open ? "收起" : "展开"}
         </button>
       </div>
+      {showThinking && (
+        <div className="border-t border-ink-100 bg-ink-50/50">
+          <button
+            onClick={() => setThinkingOpen((v) => !v)}
+            className="flex w-full items-center gap-1.5 px-4 py-1.5 text-[11px] text-slate-400 transition hover:text-slate-600"
+          >
+            <span className="text-[9px]">{thinkingOpen ? "▼" : "▶"}</span>
+            <span>💭 思考过程</span>
+            {thinkingStreaming ? (
+              <span className="inline-flex items-center gap-1 text-slate-300">
+                <i className="pulse-dot h-1 w-1 rounded-full bg-slate-400" />
+                思考中…
+              </span>
+            ) : (
+              <span className="text-slate-300">({thinking!.length} 字)</span>
+            )}
+          </button>
+          {thinkingOpen && (
+            <div
+              ref={thinkingRef}
+              className="thin-scroll max-h-40 overflow-y-auto whitespace-pre-wrap break-words px-4 pb-2.5 font-mono text-[11px] leading-relaxed text-slate-400"
+            >
+              {thinking}
+            </div>
+          )}
+        </div>
+      )}
       {open && (
         <pre
           ref={bodyRef}
