@@ -44,6 +44,9 @@ jobs:
             export PATH="$PATH:/usr/local/bin"
             cd /opt/atoms
             npm ci --omit=dev && \
-            (pm2 describe atoms-demo >/dev/null 2>&1 && pm2 restart atoms-demo --update-env || \
+            (pm2 describe atoms-demo >/dev/null 2>&1 && pm2 stop atoms-demo || true) && \
+            (command -v fuser >/dev/null 2>&1 && fuser -k -TERM 3000/tcp 2>/dev/null || true) && \
+            sleep 1 && \
+            (pm2 describe atoms-demo >/dev/null 2>&1 && pm2 start atoms-demo --update-env || \
              pm2 start npm --name atoms-demo -- start) && \
             pm2 save

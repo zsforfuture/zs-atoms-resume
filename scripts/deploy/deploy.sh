@@ -60,9 +60,12 @@ rsync -az --delete \
   "$SERVER_SSH:$REMOTE_DIR/"
 
 echo "==> [4/4] 服务器安装生产依赖并重启 PM2(进程名: $PM2_NAME)"
+# 先停 PM2 释放端口 → 清理 PM2 之外的残留进程 → 再启动,防止残留进程占端口导致新实例反复拉起失败
 ssh "${SSH_OPTS[@]}" "$SERVER_SSH" \
   "export PATH=\"\$PATH:/usr/local/bin\"; cd '$REMOTE_DIR' && npm ci --omit=dev && \
-   (pm2 describe '$PM2_NAME' >/dev/null 2>&1 && pm2 restart '$PM2_NAME' --update-env || \
+   (pm2 describe '$PM2_NAME' >/dev/null 2>&1 && pm2 stop '$PM2_NAME' || true) && \
+   (command -v fuser >/dev/null 2>&1 && fuser -k -TERM '$APP_PORT'/tcp 2>/dev/null || true) && sleep 1 && \
+   (pm2 describe '$PM2_NAME' >/dev/null 2>&1 && pm2 start '$PM2_NAME' --update-env || \
     pm2 start npm --name '$PM2_NAME' -- start) && pm2 save"
 
 echo

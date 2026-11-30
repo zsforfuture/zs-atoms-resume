@@ -11,10 +11,10 @@ echo "==> [1/6] 安装系统依赖 curl/git/rsync"
 if command -v apt-get >/dev/null 2>&1; then
   # Debian/Ubuntu 系
   sudo apt update
-  sudo apt install -y curl git rsync
+  sudo apt install -y curl git rsync psmisc
 elif command -v dnf >/dev/null 2>&1; then
   # RHEL/CentOS/Alibaba Cloud Linux 系
-  sudo dnf install -y curl git rsync
+  sudo dnf install -y curl git rsync psmisc
 else
   echo "错误: 无法识别的包管理器(仅支持 apt/dnf 系发行版)" >&2
   exit 1
