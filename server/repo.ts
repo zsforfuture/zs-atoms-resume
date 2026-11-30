@@ -110,6 +110,22 @@ export function listAppFiles(projectId: string): AppFile[] {
     .all(projectId) as unknown as AppFile[];
 }
 
+/** 保存/更新单个文件(在线 IDE 编辑),复用 app_files 主键 upsert 模式 */
+export function upsertAppFile(projectId: string, path: string, content: string): AppFile[] {
+  const db = getDb();
+  const ts = now();
+  db.prepare(
+    `INSERT INTO app_files (project_id, path, content, updated_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`
+  ).run(projectId, path, content, ts);
+  return listAppFiles(projectId);
+}
+
+export function deleteAppFile(projectId: string, path: string): AppFile[] {
+  getDb().prepare(`DELETE FROM app_files WHERE project_id = ? AND path = ?`).run(projectId, path);
+  return listAppFiles(projectId);
+}
+
 export function getAppFileBySlug(slug: string, filePath = "index.html"): AppFile | undefined {
   return getDb()
     .prepare(
