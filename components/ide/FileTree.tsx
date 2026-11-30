@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import type { AppFile } from "@/lib/types";
-import { buildTree } from "@/lib/sandbox/fs";
+import { buildTree, type TreeNode } from "@/lib/sandbox/fs";
 
 /**
  * 零依赖目录树:目录优先字母排序、折叠/展开、选中高亮。
@@ -113,9 +113,10 @@ export default function FileTree({
 
 function fileIcon(name: string): string {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  if (ext === "tsx" || ext === "jsx") return "⚛️";
+  if (ext === "ts" || ext === "js" || ext === "mjs") return "⚡";
   if (ext === "html" || ext === "htm") return "🌐";
   if (ext === "css") return "🎨";
-  if (ext === "js" || ext === "mjs" || ext === "ts" || ext === "tsx" || ext === "jsx") return "⚡";
   if (ext === "json") return "⚙️";
   if (ext === "md") return "📘";
   if (ext === "svg" || ext === "png" || ext === "jpg" || ext === "jpeg") return "🖼";

@@ -1,5 +1,15 @@
 import { getDb, now, uid } from "./db";
-import type { AppFile, Artifact, ArtifactType, Message, Project, ProjectStatus } from "@/lib/types";
+import type {
+  AppFile,
+  Artifact,
+  ArtifactType,
+  Checkpoint,
+  Message,
+  Project,
+  ProjectStatus,
+  Run,
+  RunStatus,
+} from "@/lib/types";
 
 /** Repository 层:隔离 SQL,未来可平迁 Postgres 而不影响业务代码 */
 
@@ -38,7 +48,8 @@ export function addMessage(
   projectId: string,
   role: Message["role"],
   content: string,
-  agentRole: string | null = null
+  agentRole: string | null = null,
+  runId: string | null = null
 ): Message {
   const msg: Message = {
     id: uid(),
@@ -49,8 +60,10 @@ export function addMessage(
     created_at: now(),
   };
   getDb()
-    .prepare(`INSERT INTO messages (id, project_id, role, agent_role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
-    .run(msg.id, projectId, role, agentRole, content, msg.created_at);
+    .prepare(
+      `INSERT INTO messages (id, project_id, role, agent_role, content, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(msg.id, projectId, role, agentRole, content, runId, msg.created_at);
   return msg;
 }
 
@@ -60,6 +73,168 @@ export function listMessages(projectId: string): Message[] {
     .all(projectId) as unknown as Message[];
 }
 
+export function latestMessage(projectId: string): Message | undefined {
+  return getDb()
+    .prepare(`SELECT * FROM messages WHERE project_id = ? ORDER BY rowid DESC LIMIT 1`)
+    .get(projectId) as Message | undefined;
+}
+
+/** 最新一条用户指令(状态机构建 spec 的输入;系统/agent 消息不计入) */
+export function latestUserMessage(projectId: string): Message | undefined {
+  return getDb()
+    .prepare(`SELECT * FROM messages WHERE project_id = ? AND role = 'user' ORDER BY rowid DESC LIMIT 1`)
+    .get(projectId) as Message | undefined;
+}
+
+/** messages 表 rowid 游标:检查点恢复时用于回放上下文 */
+export function latestMessageRowid(projectId: string): number {
+  return (
+    (getDb().prepare(`SELECT COALESCE(MAX(rowid), 0) AS c FROM messages WHERE project_id = ?`).get(projectId) as {
+      c: number;
+    })?.c ?? 0
+  );
+}
+
+// ---------- 状态机:runs / checkpoints ----------
+
+export function createRun(projectId: string, inputMessageId: string | null, plan: string | null = null): Run {
+  const db = getDb();
+  const id = uid();
+  const ts = now();
+  db.prepare(
+    `INSERT INTO runs (id, project_id, state, attempt, rollback_count, fix_count, input_message_id, plan, status, created_at, updated_at)
+     VALUES (?, ?, 'idle', 0, 0, 0, ?, ?, 'active', ?, ?)`
+  ).run(id, projectId, inputMessageId, plan, ts, ts);
+  return getRun(id)!;
+}
+
+export function getRun(id: string): Run | undefined {
+  return getDb().prepare(`SELECT * FROM runs WHERE id = ?`).get(id) as Run | undefined;
+}
+
+export function getActiveRun(projectId: string): Run | undefined {
+  return getDb()
+    .prepare(`SELECT * FROM runs WHERE project_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1`)
+    .get(projectId) as Run | undefined;
+}
+
+export function listRuns(projectId: string): Run[] {
+  return getDb()
+    .prepare(`SELECT * FROM runs WHERE project_id = ? ORDER BY created_at DESC LIMIT 50`)
+    .all(projectId) as unknown as Run[];
+}
+
+export function updateRun(
+  id: string,
+  patch: Partial<
+    Pick<
+      Run,
+      "state" | "attempt" | "rollback_count" | "fix_count" | "plan" | "gate" | "gate_at" | "status" | "input_message_id"
+    >
+  >
+): Run | undefined {
+  const fields = Object.keys(patch);
+  if (!fields.length) return getRun(id);
+  const sets = fields.map((f) => `${f} = ?`).join(", ");
+  getDb()
+    .prepare(`UPDATE runs SET ${sets}, updated_at = ? WHERE id = ?`)
+    .run(...(fields.map((f) => (patch as Record<string, unknown>)[f]) as (string | number | null)[]), now(), id);
+  return getRun(id);
+}
+
+export function saveCheckpoint(
+  runId: string,
+  state: string,
+  artifactVersions: string,
+  filesSnapshot: string,
+  messageCursor: string
+): Checkpoint {
+  const db = getDb();
+  const id = uid();
+  const ts = now();
+  const seq =
+    ((db.prepare(`SELECT COALESCE(MAX(seq), 0) AS m FROM checkpoints WHERE run_id = ?`).get(runId) as { m: number })?.m ??
+      0) + 1;
+  db.prepare(
+    `INSERT INTO checkpoints (id, run_id, state, seq, artifact_versions, files_snapshot, message_cursor, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, runId, state, seq, artifactVersions, filesSnapshot, messageCursor, ts);
+  // 防膨胀:每个 run 仅保留最近 10 个检查点(文件快照为主要体积来源)
+  db.prepare(
+    `DELETE FROM checkpoints WHERE run_id = ? AND seq <= (SELECT MAX(seq) FROM (SELECT seq FROM checkpoints WHERE run_id = ? ORDER BY seq DESC LIMIT 10)) `
+  ).run(runId, runId);
+  return getCheckpoint(id)!;
+}
+
+export function getCheckpoint(id: string): Checkpoint | undefined {
+  return getDb().prepare(`SELECT * FROM checkpoints WHERE id = ?`).get(id) as Checkpoint | undefined;
+}
+
+export function latestCheckpoint(runId: string): Checkpoint | undefined {
+  return getDb()
+    .prepare(`SELECT * FROM checkpoints WHERE run_id = ? ORDER BY seq DESC LIMIT 1`)
+    .get(runId) as Checkpoint | undefined;
+}
+
+/** 上溯一步的检查点(回溯目标):当前步骤出错时,回到其前一个检查点重做 */
+export function previousCheckpoint(runId: string): Checkpoint | undefined {
+  return getDb()
+    .prepare(`SELECT * FROM checkpoints WHERE run_id = ? ORDER BY seq DESC LIMIT 1 OFFSET 1`)
+    .get(runId) as Checkpoint | undefined;
+}
+
+// ---------- Artifact 版本化 ----------
+
+/** 创建同一步骤的新版本:旧版本标记 superseded,seq 取项目内全局最大 +1(时间轴保序) */
+export function createArtifactVersion(
+  projectId: string,
+  agentRole: string,
+  type: ArtifactType,
+  title: string,
+  runId: string | null
+): Artifact {
+  const db = getDb();
+  const ver =
+    ((db
+      .prepare(
+        `SELECT COALESCE(MAX(version), 0) AS m FROM artifacts WHERE project_id = ? AND agent_role = ? AND type = ? AND run_id = ?`
+      )
+      .get(projectId, agentRole, type, runId) as { m: number })?.m ?? 0) + 1;
+  db.prepare(
+    `UPDATE artifacts SET superseded = 1
+     WHERE project_id = ? AND agent_role = ? AND type = ? AND run_id = ? AND superseded = 0`
+  ).run(projectId, agentRole, type, runId);
+  const seq =
+    ((db.prepare(`SELECT COALESCE(MAX(seq), 0) AS m FROM artifacts WHERE project_id = ?`).get(projectId) as { m: number })
+      ?.m ?? 0) + 1;
+  const artifact: Artifact = {
+    id: uid(),
+    project_id: projectId,
+    agent_role: agentRole,
+    type,
+    title,
+    content: "",
+    seq,
+    version: ver,
+    superseded: 0,
+    run_id: runId,
+    created_at: now(),
+  };
+  db.prepare(
+    `INSERT INTO artifacts (id, project_id, agent_role, type, title, content, seq, version, superseded, run_id, created_at)
+     VALUES (?, ?, ?, ?, ?, '', ?, ?, 0, ?, ?)`
+  ).run(artifact.id, projectId, agentRole, type, title, seq, ver, runId, artifact.created_at);
+  return artifact;
+}
+
+/** 回溯清理:将检查点之后产生的产物全部标记为已回退(时间轴保留,带「已回退」徽标) */
+export function supersedeArtifactsAfter(runId: string, checkpointCreatedAt: string) {
+  getDb()
+    .prepare(`UPDATE artifacts SET superseded = 1 WHERE run_id = ? AND superseded = 0 AND created_at > ?`)
+    .run(runId, checkpointCreatedAt);
+}
+
+/** 老接口保留(兼容历史调用):seq 由调用方指定 */
 export function createArtifact(
   projectId: string,
   agentRole: string,
@@ -75,10 +250,16 @@ export function createArtifact(
     title,
     content: "",
     seq,
+    version: 1,
+    superseded: 0,
+    run_id: null,
     created_at: now(),
   };
   getDb()
-    .prepare(`INSERT INTO artifacts (id, project_id, agent_role, type, title, content, seq, created_at) VALUES (?, ?, ?, ?, ?, '', ?, ?)`)
+    .prepare(
+      `INSERT INTO artifacts (id, project_id, agent_role, type, title, content, seq, version, superseded, run_id, created_at)
+       VALUES (?, ?, ?, ?, ?, '', ?, 1, 0, NULL, ?)`
+    )
     .run(artifact.id, projectId, agentRole, type, title, seq, artifact.created_at);
   return artifact;
 }

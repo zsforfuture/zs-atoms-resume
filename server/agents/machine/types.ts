@@ -1,0 +1,33 @@
+import type { AgentRole, AppFile, Artifact, ArtifactType, Project, Run } from "@/lib/types";
+import type { AppSpec } from "../engine";
+
+/**
+ * 状态机执行契约:每个角色执行器实现统一接口,
+ * 由 runner 驱动「进入执行态 → 执行 → 产物落库 → 状态迁移」。
+ */
+
+export interface StepResult {
+  /** 该步骤产出的 Artifact(如 delivering 等无产物步骤可省略) */
+  artifact?: { type: ArtifactType; title: string; content: string };
+  /** 角色总结消息(时间线气泡) */
+  summary: string;
+  /** QA 专用:结构化检查结论 */
+  qa?: { passed: boolean; failures: string[] };
+  /** 工程师专用:变更后的完整文件集(由 runner 落库后转为 AppFile) */
+  files?: { path: string; content: string }[];
+}
+
+export interface ExecutorContext {
+  project: Project;
+  run: Run;
+  spec: AppSpec;
+  /** 注入的失败/驳回反馈(重试、回滚、人工门驳回时由状态机写入,消费后清除) */
+  feedback: string | null;
+  artifacts: Artifact[];
+  files: AppFile[];
+}
+
+export interface Executor {
+  role: AgentRole;
+  run(ctx: ExecutorContext): Promise<StepResult>;
+}

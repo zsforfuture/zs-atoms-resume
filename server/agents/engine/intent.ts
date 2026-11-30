@@ -42,20 +42,32 @@ const DEFAULT_FEATURES: Record<AppKind, string[]> = {
   landing: ["品牌化 Hero 区", "产品特性展示", "数据与口碑背书", "订阅表单(本地保存)"],
 };
 
-export function buildSpec(prompt: string): AppSpec {
+/**
+ * 增量迭代友好:当新指令未提及产品形态/名称/主题色时,继承上一轮 spec。
+ * inherit 传 null 可强制不继承(旧调用方不变)。
+ */
+export function buildSpec(prompt: string, inherit?: Partial<AppSpec> | null): AppSpec {
   const text = prompt.trim();
 
-  const kind = KIND_RULES.find(([, re]) => re.test(text))?.[0] ?? "todo";
+  const kind = KIND_RULES.find(([, re]) => re.test(text))?.[0] ?? inherit?.kind ?? "todo";
 
   const color = COLORS.find(([re]) => re.test(text));
-  const accent = color?.[1] ?? "#6366f1";
-  const accentName = color?.[2] ?? "靛蓝(默认)";
+  const accent = color?.[1] ?? inherit?.accent ?? "#6366f1";
+  const accentName = color?.[2] ?? inherit?.accentName ?? "靛蓝(默认)";
 
-  // 名称抽取:《XX》、"XX"、叫 XX / 名为 XX,失败则用类型默认名
+  // 名称抽取:《XX》、"XX"、叫 XX / 名为 XX,失败则继承或取类型默认名
   const quoted = text.match(/[《「"“']([^》」"”']{2,20})[》」"”']/)?.[1];
   const named = text.match(/(?:叫做?|名为|起名|叫)\s*([^\s,。,.]{2,20})/)?.[1];
-  const appName = quoted || named || DEFAULT_NAMES[kind][0];
-  const tagline = DEFAULT_NAMES[kind][1];
+  const appName = quoted || named || inherit?.appName || DEFAULT_NAMES[kind][0];
+  const tagline = inherit?.tagline ?? DEFAULT_NAMES[kind][1];
 
-  return { kind, appName, tagline, prompt: text, accent, accentName, features: DEFAULT_FEATURES[kind] };
+  return {
+    kind,
+    appName,
+    tagline,
+    prompt: text,
+    accent,
+    accentName,
+    features: inherit?.features ?? DEFAULT_FEATURES[kind],
+  };
 }

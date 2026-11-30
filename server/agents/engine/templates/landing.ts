@@ -1,107 +1,215 @@
 import type { AppSpec } from "../intent";
+import type { ComponentFile } from "./scaffold";
 
-/** 品牌落地页模板:Hero、特性、数据、订阅表单(localStorage)、平滑滚动、响应式 */
-export function landingTemplate(spec: AppSpec): string {
-  const { appName, tagline, accent } = spec;
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>${appName} — ${tagline}</title>
-<style>
-  :root { --accent: ${accent}; --ink: #101828; --muted: #667085; }
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
-  body { font-family: -apple-system, "PingFang SC", "Segoe UI", sans-serif; color: var(--ink); background: #fff; }
-  nav { position: sticky; top: 0; z-index: 10; backdrop-filter: blur(12px); background: #ffffffcc; border-bottom: 1px solid #f0f2f5; }
-  .nav-in { max-width: 1080px; margin: 0 auto; padding: 16px 24px; display: flex; align-items: center; }
-  .logo { font-weight: 800; font-size: 20px; display: flex; align-items: center; gap: 8px; }
-  .logo span { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, var(--accent), ${accent}77); display: inline-block; }
-  .nav-links { margin-left: auto; display: flex; gap: 24px; font-size: 14px; }
-  .nav-links a { color: var(--muted); text-decoration: none; }
-  .nav-links a:hover { color: var(--ink); }
-  .btn { display: inline-block; padding: 12px 26px; border-radius: 12px; background: var(--accent); color: #fff; font-weight: 600;
-    text-decoration: none; border: none; font-size: 15px; cursor: pointer; box-shadow: 0 10px 24px ${accent}40; transition: transform .15s; }
-  .btn:hover { transform: translateY(-2px); }
-  .hero { text-align: center; padding: 110px 24px 90px; position: relative; overflow: hidden;
-    background: radial-gradient(700px 340px at 50% -10%, ${accent}1f, transparent); }
-  .badge { display: inline-block; padding: 6px 14px; border-radius: 99px; background: ${accent}14; color: var(--accent);
-    font-size: 13px; font-weight: 600; margin-bottom: 24px; }
-  .hero h1 { font-size: clamp(34px, 6vw, 60px); letter-spacing: -1.5px; line-height: 1.15; }
-  .hero h1 em { font-style: normal; background: linear-gradient(120deg, var(--accent), ${accent}88);
-    -webkit-background-clip: text; background-clip: text; color: transparent; }
-  .hero p { max-width: 560px; margin: 22px auto 34px; color: var(--muted); font-size: 17px; line-height: 1.8; }
-  section { max-width: 1080px; margin: 0 auto; padding: 80px 24px; }
-  .sec-title { text-align: center; font-size: 32px; letter-spacing: -0.5px; margin-bottom: 12px; }
-  .sec-sub { text-align: center; color: var(--muted); margin-bottom: 48px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 20px; }
-  .card { border: 1px solid #eef1f5; border-radius: 20px; padding: 28px; transition: box-shadow .25s, transform .25s; background: #fff; }
-  .card:hover { box-shadow: 0 20px 44px #10182812; transform: translateY(-4px); }
-  .card .ic { width: 44px; height: 44px; border-radius: 12px; background: ${accent}14; display: flex; align-items: center;
-    justify-content: center; font-size: 22px; margin-bottom: 16px; }
-  .card h3 { font-size: 18px; margin-bottom: 8px; }
-  .card p { color: var(--muted); font-size: 14px; line-height: 1.8; }
-  .numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 20px; text-align: center;
-    background: linear-gradient(135deg, ${accent}0f, ${accent}05); border-radius: 24px; padding: 48px 24px; }
-  .numbers b { display: block; font-size: 38px; color: var(--accent); letter-spacing: -1px; }
-  .numbers span { color: var(--muted); font-size: 14px; }
-  .cta { text-align: center; }
-  #sub-form { display: flex; gap: 10px; max-width: 440px; margin: 26px auto 0; }
-  #sub-form input { flex: 1; padding: 13px 16px; border: 1px solid #e4e7ec; border-radius: 12px; font-size: 14px; outline: none; }
-  #sub-form input:focus { border-color: var(--accent); }
-  #sub-msg { margin-top: 14px; font-size: 14px; color: var(--accent); min-height: 20px; }
-  footer { border-top: 1px solid #f0f2f5; padding: 28px 24px; text-align: center; color: var(--muted); font-size: 13px; }
-</style>
-</head>
-<body>
-<nav><div class="nav-in">
-  <div class="logo"><span></span>${appName}</div>
-  <div class="nav-links"><a href="#features">特性</a><a href="#numbers">数据</a><a href="#cta">开始使用</a></div>
-</div></nav>
-<header class="hero">
-  <div class="badge">✦ 由 Atoms Demo 的 AI 团队构建</div>
-  <h1>${appName}<br><em>${tagline}</em></h1>
-  <p>从一个简单的想法出发,AI 团队为你完成需求分析、产品设计、架构与编码。这就是下一代软件的构建方式。</p>
-  <a class="btn" href="#cta">立即体验 →</a>
-</header>
-<section id="features">
-  <h2 class="sec-title">为想法加速</h2>
-  <p class="sec-sub">从灵感到产品,只需要一次对话</p>
-  <div class="grid">
-    <div class="card"><div class="ic">🤖</div><h3>多智能体协作</h3><p>需求分析师、产品经理、架构师与工程师协同工作,像一支真实的产品团队。</p></div>
-    <div class="card"><div class="ic">⚡</div><h3>分钟级交付</h3><p>标准化作业流程驱动,从需求到可运行应用,以分钟而非周计。</p></div>
-    <div class="card"><div class="ic">🎨</div><h3>设计即生产力</h3><p>每个产物都经过设计规范约束,开箱即用的现代界面与交互。</p></div>
-  </div>
-</section>
-<section id="numbers">
-  <div class="numbers">
-    <div><b>5</b><span>专业 AI 角色</span></div>
-    <div><b>1</b><span>次对话即可开始</span></div>
-    <div><b>100%</b><span>代码可查看</span></div>
-    <div><b>∞</b><span>迭代的可能</span></div>
-  </div>
-</section>
-<section id="cta" class="cta">
-  <h2 class="sec-title">保持关注</h2>
-  <p class="sec-sub">留下邮箱,获取产品更新(演示:数据仅保存在本地浏览器)</p>
-  <form id="sub-form"><input id="email" type="email" required placeholder="you@example.com"><button class="btn" type="submit">订阅</button></form>
-  <p id="sub-msg"></p>
-</section>
-<footer>© 2026 ${appName} · Generated by Atoms Demo</footer>
-<script>
-  document.getElementById('sub-form').addEventListener('submit', (e) => {
+/**
+ * 品牌落地页(React + TSX):导航、Hero、特性矩阵、数据背书、订阅 CTA(localStorage)、页脚。
+ */
+export function landingTemplate(spec: AppSpec): ComponentFile[] {
+  const { appName, tagline } = spec;
+
+  const app = `import Nav from "./components/Nav";
+import Hero from "./components/Hero";
+import Features from "./components/Features";
+import Numbers from "./components/Numbers";
+import Subscribe from "./components/Subscribe";
+import Footer from "./components/Footer";
+
+export default function App() {
+  return (
+    <div className="bg-white text-[#101828]">
+      <Nav appName=${JSON.stringify(appName)} />
+      <Hero appName=${JSON.stringify(appName)} tagline=${JSON.stringify(tagline)} />
+      <Features />
+      <Numbers />
+      <Subscribe />
+      <Footer appName=${JSON.stringify(appName)} />
+    </div>
+  );
+}
+`;
+
+  const nav = `interface NavProps {
+  appName: string;
+}
+
+export default function Nav({ appName }: NavProps) {
+  return (
+    <nav className="sticky top-0 z-10 border-b border-[#f0f2f5] bg-white/80 backdrop-blur-xl">
+      <div className="mx-auto flex max-w-[1080px] items-center px-6 py-4">
+        <div className="flex items-center gap-2 text-xl font-extrabold">
+          <span
+            className="inline-block h-[26px] w-[26px] rounded-lg"
+            style={{ background: "linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 50%, white))" }}
+          />
+          {appName}
+        </div>
+        <div className="ml-auto flex gap-6 text-sm">
+          <a href="#features" className="text-[#667085] transition hover:text-[#101828]">特性</a>
+          <a href="#numbers" className="text-[#667085] transition hover:text-[#101828]">数据</a>
+          <a href="#cta" className="text-[#667085] transition hover:text-[#101828]">开始使用</a>
+        </div>
+      </div>
+    </nav>
+  );
+}
+`;
+
+  const hero = `interface HeroProps {
+  appName: string;
+  tagline: string;
+}
+
+export default function Hero({ appName, tagline }: HeroProps) {
+  return (
+    <header
+      className="overflow-hidden px-6 pb-[90px] pt-[110px] text-center"
+      style={{ background: "radial-gradient(700px 340px at 50% -10%, color-mix(in srgb, var(--accent) 12%, transparent), transparent)" }}
+    >
+      <span className="mb-6 inline-block rounded-full bg-[var(--accent)]/10 px-3.5 py-1.5 text-[13px] font-semibold text-[var(--accent)]">
+        ✦ 由 Atoms Demo 的 AI 团队构建
+      </span>
+      <h1 className="text-[clamp(34px,6vw,60px)] font-bold leading-[1.15] tracking-tight">
+        {appName}
+        <br />
+        <em className="not-italic text-[var(--accent)]">{tagline}</em>
+      </h1>
+      <p className="mx-auto mb-9 mt-6 max-w-[560px] text-[17px] leading-[1.8] text-[#667085]">
+        从一个简单的想法出发,AI 团队为你完成需求分析、产品设计、架构与编码。这就是下一代软件的构建方式。
+      </p>
+      <a
+        href="#cta"
+        className="inline-block rounded-xl bg-[var(--accent)] px-7 py-3 text-[15px] font-semibold text-white shadow-lg transition hover:-translate-y-0.5"
+      >
+        立即体验 →
+      </a>
+    </header>
+  );
+}
+`;
+
+  const features = `const FEATURES = [
+  { icon: "🤖", title: "多智能体协作", desc: "需求分析师、产品经理、架构师与工程师协同工作,像一支真实的产品团队。" },
+  { icon: "⚡", title: "分钟级交付", desc: "标准化作业流程驱动,从需求到可运行应用,以分钟而非周计。" },
+  { icon: "🎨", title: "设计即生产力", desc: "每个产物都经过设计规范约束,开箱即用的现代界面与交互。" },
+];
+
+export default function Features() {
+  return (
+    <section id="features" className="mx-auto max-w-[1080px] px-6 py-20">
+      <h2 className="mb-3 text-center text-[32px] font-bold tracking-tight">为想法加速</h2>
+      <p className="mb-12 text-center text-[#667085]">从灵感到产品,只需要一次对话</p>
+      <div className="grid gap-5 [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))]">
+        {FEATURES.map((f) => (
+          <div
+            key={f.title}
+            className="rounded-[20px] border border-[#eef1f5] bg-white p-7 transition hover:-translate-y-1 hover:shadow-xl"
+          >
+            <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--accent)]/10 text-[22px]">
+              {f.icon}
+            </div>
+            <h3 className="mb-2 text-lg font-semibold">{f.title}</h3>
+            <p className="text-sm leading-[1.8] text-[#667085]">{f.desc}</p>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+`;
+
+  const numbers = `const NUMBERS = [
+  { value: "5", label: "专业 AI 角色" },
+  { value: "1", label: "次对话即可开始" },
+  { value: "100%", label: "代码可查看" },
+  { value: "∞", label: "迭代的可能" },
+];
+
+export default function Numbers() {
+  return (
+    <section id="numbers" className="mx-auto max-w-[1080px] px-6 pb-20">
+      <div className="grid gap-5 rounded-3xl bg-[var(--accent)]/5 px-6 py-12 text-center [grid-template-columns:repeat(auto-fit,minmax(160px,1fr))]">
+        {NUMBERS.map((n) => (
+          <div key={n.label}>
+            <b className="block text-[38px] font-bold tracking-tight text-[var(--accent)]">{n.value}</b>
+            <span className="text-sm text-[#667085]">{n.label}</span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+`;
+
+  const subscribe = `import { useState, type FormEvent } from "react";
+
+const STORAGE_KEY = "atoms-landing-subs";
+
+export default function Subscribe() {
+  const [email, setEmail] = useState("");
+  const [message, setMessage] = useState("");
+
+  const submit = (e: FormEvent) => {
     e.preventDefault();
-    const email = document.getElementById('email').value.trim();
-    if (!email) return;
-    let list = [];
-    try { list = JSON.parse(localStorage.getItem('atoms-landing-subs')) || []; } catch (err) { list = []; }
-    if (!list.includes(email)) list.push(email);
-    localStorage.setItem('atoms-landing-subs', JSON.stringify(list));
-    document.getElementById('sub-msg').textContent = '✓ 订阅成功:' + email + '(已保存到本地,共 ' + list.length + ' 位订阅者)';
-    document.getElementById('email').value = '';
-  });
-</script>
-</body>
-</html>`;
+    const value = email.trim();
+    if (!value) return;
+    let list: string[] = [];
+    try {
+      list = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]") as string[];
+    } catch {
+      list = [];
+    }
+    if (!list.includes(value)) list.push(value);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+    setMessage("✓ 订阅成功:" + value + "(已保存到本地,共 " + list.length + " 位订阅者)");
+    setEmail("");
+  };
+
+  return (
+    <section id="cta" className="mx-auto max-w-[1080px] px-6 pb-20 text-center">
+      <h2 className="mb-3 text-[32px] font-bold tracking-tight">保持关注</h2>
+      <p className="text-[#667085]">留下邮箱,获取产品更新(演示:数据仅保存在本地浏览器)</p>
+      <form onSubmit={submit} className="mx-auto mt-7 flex max-w-[440px] gap-2.5">
+        <input
+          type="email"
+          required
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          placeholder="you@example.com"
+          className="flex-1 rounded-xl border border-[#e4e7ec] px-4 py-3 text-sm outline-none focus:border-[var(--accent)]"
+        />
+        <button
+          type="submit"
+          className="rounded-xl bg-[var(--accent)] px-6 text-[15px] font-semibold text-white transition hover:opacity-90"
+        >
+          订阅
+        </button>
+      </form>
+      <p className="mt-3.5 min-h-5 text-sm text-[var(--accent)]">{message}</p>
+    </section>
+  );
+}
+`;
+
+  const footer = `interface FooterProps {
+  appName: string;
+}
+
+export default function Footer({ appName }: FooterProps) {
+  return (
+    <footer className="border-t border-[#f0f2f5] px-6 py-7 text-center text-[13px] text-[#667085]">
+      © 2026 {appName} · Generated by Atoms Demo
+    </footer>
+  );
+}
+`;
+
+  return [
+    { path: "src/components/Nav.tsx", content: nav },
+    { path: "src/components/Hero.tsx", content: hero },
+    { path: "src/components/Features.tsx", content: features },
+    { path: "src/components/Numbers.tsx", content: numbers },
+    { path: "src/components/Subscribe.tsx", content: subscribe },
+    { path: "src/components/Footer.tsx", content: footer },
+    { path: "src/App.tsx", content: app },
+  ];
 }

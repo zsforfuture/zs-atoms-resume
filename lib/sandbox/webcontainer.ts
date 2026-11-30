@@ -122,7 +122,11 @@ export class WebContainersRuntime implements SandboxRuntime {
     }
     this.serverProc = null;
     if (this.instance) {
-      await this.instance.teardown().catch(() => {});
+      try {
+        this.instance.teardown();
+      } catch {
+        /* teardown 幂等,忽略重复释放 */
+      }
       this.instance = null;
     }
   }

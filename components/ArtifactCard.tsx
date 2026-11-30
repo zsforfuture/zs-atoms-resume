@@ -30,11 +30,16 @@ export default function ArtifactCard({ artifact, streaming }: { artifact: Artifa
         <div className="min-w-0">
           <div className="text-sm font-semibold">
             {agent?.name} <span className="font-normal text-ink-500">· {agent?.title}</span>
+            {artifact.version > 1 && (
+              <span className="ml-1.5 rounded bg-ink-100 px-1.5 py-0.5 text-[10px] font-medium text-ink-500">v{artifact.version}</span>
+            )}
           </div>
           <div className="truncate text-xs text-ink-500">{artifact.title}</div>
         </div>
         <span className="ml-auto flex-none text-xs">
-          {streaming ? (
+          {artifact.superseded ? (
+            <span className="text-ink-400">↩️ 已回退</span>
+          ) : streaming ? (
             <span className="inline-flex items-center gap-1.5 text-brand-600">
               <i className="pulse-dot h-1.5 w-1.5 rounded-full bg-brand-500" />
               生成中

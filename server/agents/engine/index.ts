@@ -3,6 +3,7 @@ import { buildSpec } from "./intent";
 import { todoTemplate } from "./templates/todo";
 import { notesTemplate } from "./templates/notes";
 import { landingTemplate } from "./templates/landing";
+import { scaffold } from "./templates/scaffold";
 
 export { buildSpec };
 export type { AppSpec };
@@ -30,9 +31,10 @@ export function makePrd(spec: AppSpec): string {
 ${spec.features.map((f, i) => `${i + 1}. ${f}`).join("\n")}
 
 ## 4. 非功能需求
-- 响应式布局,兼容移动端与桌面端
-- 单文件交付,无外部依赖,可离线运行
-- 首屏渲染 < 100ms(纯静态,无网络请求)
+- React + TypeScript 工程化交付,组件化拆分,可下载继续开发
+- 桌面端优先布局,兼容常见屏幕宽度
+- preview.html 即时预览,零构建等待;沙箱可运行真实 Vite 工程
+- 首屏渲染 < 1s(即时预览 CDN 编译)
 
 ## 5. 验收标准
 - 所有 P0 功能可手工操作验证
@@ -69,22 +71,20 @@ ${spec.kind === "notes" ? "双栏工作台:左侧笔记列表(搜索 + 新建),�
 `;
 }
 
-export function makeArchitecture(spec: AppSpec): string {
+export function makeArchitecture(spec: AppSpec, files: { path: string }[]): string {
+  const tree = files.map((f) => `├── ${f.path}`).join("\n");
   return `# 技术方案:${spec.appName}
 
 ## 架构决策
-采用**单文件静态应用**(HTML + CSS + 原生 JS),理由:
-1. 零构建、零依赖,生成即可运行与分发
-2. 无服务端执行,天然隔离,安全可控
-3. 数据通过 localStorage 持久化,满足离线可用
+采用 **React + TypeScript + Vite + Tailwind CSS** 工程化架构(对齐 Atoms 产物形态),理由:
+1. 组件化 + 类型系统:LLM 生成质量最高,便于后续增量修改与人工维护
+2. 标准工程可交付:下载后 npm install 即可继续开发、构建与部署
+3. 双模式预览:preview.html(CDN React + Babel 编译)零构建即时预览;WebContainers 沙箱可运行真实 Vite dev server
 
-## 组件结构
+## File Tree Plan(架构先行)
 \`\`\`
 ${spec.appName}/
-└── index.html
-    ├── <style>  设计令牌(CSS 变量)+ 组件样式
-    ├── <body>   语义化静态结构
-    └── <script> 状态管理 + 渲染 + 事件绑定
+${tree}
 \`\`\`
 
 ## 数据模型
@@ -96,44 +96,54 @@ ${spec.kind === "notes" ? `Note { id: string; title: string; body: string; updat
 \`\`\`
 
 ## 关键机制
-- **渲染**:状态变更 → 安全 DOM 构建(textContent,杜绝 XSS)→ 局部重绘
-- **持久化**:写操作统一经 save() 序列化落盘;读取时 try/catch 容错
-- **事件**:事件委托绑定在容器上,动态节点无需重复绑定
+- **状态管理**:React Hooks(useState/useMemo),状态变更驱动声明式重渲染,杜绝手动 DOM 操作与 XSS
+- **持久化**:写操作统一序列化入 localStorage;读取时 try/catch 容错
+- **主题令牌**:CSS 变量 --accent 贯穿组件,Tailwind 静态类名保证双模式(构建时/运行时)一致
 `;
 }
 
 export function generateCode(spec: AppSpec): { path: string; content: string }[] {
-  const html =
+  const components =
     spec.kind === "notes" ? notesTemplate(spec) : spec.kind === "landing" ? landingTemplate(spec) : todoTemplate(spec);
+  return scaffold(spec, components);
+}
+
+export interface QaCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+/** QA 结构化检查:供状态机判定 pass/fail(报告文本由 reviewCode 生成) */
+export function runChecks(spec: AppSpec, files: { path: string; content: string }[]): QaCheck[] {
+  const pkg = files.find((f) => f.path === "package.json")?.content ?? "";
+  const preview = files.find((f) => f.path === "preview.html")?.content ?? "";
+  const appTsx = files.find((f) => f.path === "src/App.tsx")?.content ?? "";
+  const allContent = files.map((f) => f.content).join("\n");
+  const componentCount = files.filter((f) => f.path.startsWith("src/components/") && f.path.endsWith(".tsx")).length;
   return [
-    { path: "index.html", content: html },
-    {
-      path: "README.md",
-      content: `# ${spec.appName}\n\n${spec.tagline}\n\n由 Atoms Demo 多智能体团队自动生成。\n\n## 运行\n直接用浏览器打开 index.html,或访问本项目的 /apps 地址。\n\n## 原始需求\n${spec.prompt}\n`,
-    },
+    { name: "工程配置完整", ok: pkg.includes('"dev"') && files.some((f) => f.path === "vite.config.ts"), detail: "package.json 含 dev 脚本与 Vite 配置" },
+    { name: "入口组件存在", ok: appTsx.includes("export default function App"), detail: "src/App.tsx 导出根组件" },
+    { name: "组件化拆分", ok: componentCount >= 3, detail: `src/components/ 下共 ${componentCount} 个组件` },
+    { name: "即时预览可用", ok: preview.includes("Babel.transform") && preview.includes("react@18"), detail: "preview.html 内联 TSX + CDN 编译" },
+    { name: "类型安全", ok: files.some((f) => f.path === "src/types.ts") || spec.kind === "landing", detail: "共享类型定义或纯展示页" },
+    { name: "数据持久化", ok: allContent.includes("localStorage"), detail: "使用 localStorage 保存用户数据" },
+    { name: "XSS 防护", ok: !allContent.includes("dangerouslySetInnerHTML"), detail: "声明式渲染,未使用危险 HTML 注入" },
+    { name: "主题令牌统一", ok: allContent.includes("var(--accent)"), detail: `品牌色 ${spec.accent}(${spec.accentName}) 经 CSS 变量贯穿` },
   ];
 }
 
 /** QA:对生成产物执行真实的静态检查并输出报告 */
 export function reviewCode(spec: AppSpec, files: { path: string; content: string }[]): string {
-  const html = files.find((f) => f.path === "index.html")?.content ?? "";
-  const checks: [string, boolean, string][] = [
-    ["文档结构完整", /<!DOCTYPE html>/i.test(html) && /<\/html>\s*$/.test(html.trim()), "DOCTYPE 与闭合 </html> 存在"],
-    ["页面标题正确", html.includes(`<title>`), `<title> 包含应用名 ${spec.appName}`],
-    ["视口适配", html.includes('name="viewport"'), "存在 viewport meta,支持移动端"],
-    ["交互逻辑存在", (html.match(/addEventListener/g) || []).length >= 2, `检测到 ${(html.match(/addEventListener/g) || []).length} 处事件绑定`],
-    ["数据持久化", html.includes("localStorage"), "使用 localStorage 保存用户数据"],
-    ["XSS 防护", !html.includes("innerHTML"), "未使用 innerHTML,采用 textContent 安全渲染"],
-    ["无外部依赖", !/src=["']https?:/.test(html), "无第三方脚本,可离线运行"],
-  ];
-  const passed = checks.filter(([, ok]) => ok).length;
+  const checks = runChecks(spec, files);
+  const passed = checks.filter((c) => c.ok).length;
   return `# 质量检查报告:${spec.appName}
 
 **结论:${passed}/${checks.length} 项通过${passed === checks.length ? ",准予交付 ✅" : ",存在风险项 ⚠️"}**
 
 | 检查项 | 结果 | 说明 |
 | --- | --- | --- |
-${checks.map(([name, ok, detail]) => `| ${name} | ${ok ? "✅ 通过" : "❌ 未通过"} | ${detail} |`).join("\n")}
+${checks.map((c) => `| ${c.name} | ${c.ok ? "✅ 通过" : "❌ 未通过"} | ${c.detail} |`).join("\n")}
 
 ## 手工验收建议
 1. 在预览面板完成一次完整的核心操作(新增 → 变更 → 删除)

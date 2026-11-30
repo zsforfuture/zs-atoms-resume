@@ -37,7 +37,7 @@ export default function RunLog({ files }: { files: AppFile[] }) {
             </button>
           ) : (
             <button
-              onClick={() => void (status === "error" || status === "running" ? restart(files) : start(files))}
+              onClick={() => void (status === "error" ? restart(files) : start(files))}
               className="rounded-md bg-emerald-600 px-2.5 py-0.5 text-xs font-medium text-white hover:bg-emerald-500"
             >
               ▶ 运行

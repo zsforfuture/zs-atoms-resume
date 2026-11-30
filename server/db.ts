@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS messages (
   role TEXT NOT NULL,
   agent_role TEXT,
   content TEXT NOT NULL,
+  run_id TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_project ON messages(project_id, created_at);
@@ -35,6 +36,9 @@ CREATE TABLE IF NOT EXISTS artifacts (
   title TEXT NOT NULL,
   content TEXT NOT NULL DEFAULT '',
   seq INTEGER NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL DEFAULT 1,
+  superseded INTEGER NOT NULL DEFAULT 0,
+  run_id TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_project ON artifacts(project_id, seq);
@@ -50,7 +54,45 @@ CREATE TABLE IF NOT EXISTS app_settings (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'idle',
+  attempt INTEGER NOT NULL DEFAULT 0,
+  rollback_count INTEGER NOT NULL DEFAULT 0,
+  fix_count INTEGER NOT NULL DEFAULT 0,
+  input_message_id TEXT,
+  plan TEXT,
+  gate TEXT,
+  gate_at TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, created_at);
+CREATE TABLE IF NOT EXISTS checkpoints (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  artifact_versions TEXT NOT NULL,
+  files_snapshot TEXT NOT NULL,
+  message_cursor TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id, seq);
 `;
+
+/** 旧库补列:CREATE TABLE IF NOT EXISTS 不会修改已存在的表,需逐列 ALTER(幂等) */
+function migrateColumns(db: DatabaseSync) {
+  const cols = (table: string) =>
+    (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
+  const artifactCols = cols("artifacts");
+  if (!artifactCols.includes("version")) db.exec(`ALTER TABLE artifacts ADD COLUMN version INTEGER NOT NULL DEFAULT 1`);
+  if (!artifactCols.includes("superseded")) db.exec(`ALTER TABLE artifacts ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0`);
+  if (!artifactCols.includes("run_id")) db.exec(`ALTER TABLE artifacts ADD COLUMN run_id TEXT`);
+  if (!cols("messages").includes("run_id")) db.exec(`ALTER TABLE messages ADD COLUMN run_id TEXT`);
+}
 
 function createDb(): DatabaseSync {
   const dbPath = process.env.ATOMS_DB_PATH || path.join(process.cwd(), "data", "atoms.db");
@@ -59,13 +101,14 @@ function createDb(): DatabaseSync {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
+  migrateColumns(db);
   return db;
 }
 
 const globalForDb = globalThis as unknown as { __atomsDb?: DatabaseSync; __atomsSchemaV?: number };
 
 // 修改 SCHEMA 后递增版本号:dev 热重载或进程升级时自动补齐新表(IF NOT EXISTS 幂等)
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 export function getDb(): DatabaseSync {
   if (!globalForDb.__atomsDb) {
@@ -73,6 +116,7 @@ export function getDb(): DatabaseSync {
   }
   if (globalForDb.__atomsSchemaV !== SCHEMA_VERSION) {
     globalForDb.__atomsDb.exec(SCHEMA);
+    migrateColumns(globalForDb.__atomsDb);
     globalForDb.__atomsSchemaV = SCHEMA_VERSION;
   }
   return globalForDb.__atomsDb;

@@ -1,158 +1,282 @@
 import type { AppSpec } from "../intent";
+import type { ComponentFile } from "./scaffold";
 
-/** 精品 Todo 应用模板:增删改查、状态筛选、进度统计、localStorage 持久化 */
-export function todoTemplate(spec: AppSpec): string {
-  const { appName, tagline, accent } = spec;
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>${appName}</title>
-<style>
-  :root { --accent: ${accent}; --bg: #f6f7fb; --card: #ffffff; --ink: #1a2233; --muted: #8a94a6; }
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: -apple-system, "PingFang SC", "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); min-height: 100vh; }
-  .glow { position: fixed; inset: 0; pointer-events: none; background:
-    radial-gradient(600px 300px at 15% -5%, ${accent}22, transparent),
-    radial-gradient(500px 260px at 90% 0%, ${accent}18, transparent); }
-  .wrap { position: relative; max-width: 640px; margin: 0 auto; padding: 56px 20px 80px; }
-  header { text-align: center; margin-bottom: 32px; }
-  .logo { width: 56px; height: 56px; margin: 0 auto 16px; border-radius: 16px; display: flex; align-items: center; justify-content: center;
-    background: linear-gradient(135deg, var(--accent), ${accent}99); color: #fff; font-size: 26px; box-shadow: 0 12px 30px ${accent}44; }
-  h1 { font-size: 30px; letter-spacing: -0.5px; }
-  .tagline { color: var(--muted); margin-top: 8px; font-size: 14px; }
-  .composer { display: flex; gap: 10px; margin-bottom: 20px; }
-  #input { flex: 1; padding: 16px 18px; font-size: 15px; border: 1px solid #e5e9f0; border-radius: 14px; background: var(--card);
-    outline: none; transition: border .2s, box-shadow .2s; }
-  #input:focus { border-color: var(--accent); box-shadow: 0 0 0 4px ${accent}1a; }
-  #add { padding: 0 22px; border: none; border-radius: 14px; background: var(--accent); color: #fff; font-size: 15px; font-weight: 600;
-    cursor: pointer; transition: transform .15s, opacity .2s; }
-  #add:hover { opacity: .9; transform: translateY(-1px); }
-  .stats { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; font-size: 13px; color: var(--muted); }
-  .bar { flex: 1; height: 6px; border-radius: 99px; background: #e8ecf3; overflow: hidden; }
-  .bar > div { height: 100%; width: 0; border-radius: 99px; background: linear-gradient(90deg, var(--accent), ${accent}aa); transition: width .4s ease; }
-  .filters { display: flex; gap: 8px; margin-bottom: 16px; }
-  .filters button { padding: 7px 14px; font-size: 13px; border-radius: 99px; border: 1px solid #e5e9f0; background: var(--card); color: var(--muted); cursor: pointer; }
-  .filters button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-  #clear-done { margin-left: auto; border: none; background: none; }
-  #clear-done:hover { color: #ef4444; }
-  ul { list-style: none; display: flex; flex-direction: column; gap: 10px; }
-  li.task { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1px solid #edf0f5; border-radius: 14px;
-    padding: 14px 16px; animation: pop .25s ease; }
-  @keyframes pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-  .check { width: 22px; height: 22px; flex: none; border-radius: 50%; border: 2px solid #d5dce6; cursor: pointer; display: flex;
-    align-items: center; justify-content: center; color: transparent; font-size: 13px; transition: all .2s; background: none; }
-  .check:hover { border-color: var(--accent); }
-  li.done .check { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .text { flex: 1; font-size: 15px; word-break: break-all; }
-  li.done .text { color: var(--muted); text-decoration: line-through; }
-  .del { border: none; background: none; color: #c3ccd9; font-size: 17px; cursor: pointer; padding: 4px; border-radius: 8px; }
-  .del:hover { color: #ef4444; background: #fef2f2; }
-  .empty { text-align: center; padding: 48px 0; color: var(--muted); font-size: 14px; }
-  .empty .icon { font-size: 40px; margin-bottom: 12px; }
-  footer { text-align: center; margin-top: 36px; color: var(--muted); font-size: 12px; }
-</style>
-</head>
-<body>
-<div class="glow"></div>
-<div class="wrap">
-  <header>
-    <div class="logo">✓</div>
-    <h1>${appName}</h1>
-    <p class="tagline">${tagline}</p>
-  </header>
-  <form class="composer" id="form">
-    <input id="input" placeholder="添加一个任务,回车保存…" autocomplete="off" maxlength="200">
-    <button id="add" type="submit">添加</button>
-  </form>
-  <div class="stats">
-    <span id="stat-text">0 个任务</span>
-    <div class="bar"><div id="bar-fill"></div></div>
-    <span id="stat-pct">0%</span>
-  </div>
-  <div class="filters">
-    <button data-f="all" class="active">全部</button>
-    <button data-f="active">进行中</button>
-    <button data-f="done">已完成</button>
-    <button id="clear-done">清除已完成</button>
-  </div>
-  <ul id="list"></ul>
-  <div class="empty" id="empty" hidden><div class="icon">🌱</div><p>暂无任务,从添加第一件小事开始吧</p></div>
-  <footer>由 Atoms Demo 的 AI 团队生成 · 数据保存在本地浏览器</footer>
-</div>
-<script>
-  const KEY = 'atoms-todo-v1';
-  let tasks = [];
-  let filter = 'all';
-  try { tasks = JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) { tasks = []; }
-  const $ = (id) => document.getElementById(id);
-  const save = () => localStorage.setItem(KEY, JSON.stringify(tasks));
+/**
+ * Todo 应用(React + TSX):增删改查、状态筛选、进度统计、localStorage 持久化。
+ * 组件源码遵循 scaffold 约定:仅依赖 react,主题色用 var(--accent) + Tailwind 静态类名。
+ */
+export function todoTemplate(spec: AppSpec): ComponentFile[] {
+  const { appName, tagline } = spec;
 
-  function taskNode(t) {
-    const li = document.createElement('li');
-    li.className = 'task' + (t.done ? ' done' : '');
-    li.dataset.id = t.id;
-    const check = document.createElement('button');
-    check.className = 'check';
-    check.dataset.act = 'toggle';
-    check.setAttribute('aria-label', '切换完成');
-    check.textContent = '✓';
-    const span = document.createElement('span');
-    span.className = 'text';
-    span.textContent = t.text;
-    const del = document.createElement('button');
-    del.className = 'del';
-    del.dataset.act = 'del';
-    del.setAttribute('aria-label', '删除');
-    del.textContent = '×';
-    li.append(check, span, del);
-    return li;
+  const types = `export interface Task {
+  id: string;
+  text: string;
+  done: boolean;
+  createdAt: number;
+}
+
+export type Filter = "all" | "active" | "done";
+`;
+
+  const app = `import { useEffect, useMemo, useState } from "react";
+import Header from "./components/Header";
+import TaskComposer from "./components/TaskComposer";
+import Stats from "./components/Stats";
+import FilterBar from "./components/FilterBar";
+import TaskList from "./components/TaskList";
+import type { Filter, Task } from "./types";
+
+const STORAGE_KEY = "atoms-todo-v1";
+
+function loadTasks(): Task[] {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]") as Task[];
+  } catch {
+    return [];
+  }
+}
+
+export default function App() {
+  const [tasks, setTasks] = useState<Task[]>(loadTasks);
+  const [filter, setFilter] = useState<Filter>("all");
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
+  }, [tasks]);
+
+  const addTask = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setTasks((prev) => [
+      { id: Date.now().toString(36), text: trimmed, done: false, createdAt: Date.now() },
+      ...prev,
+    ]);
+  };
+
+  const toggleTask = (id: string) =>
+    setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, done: !t.done } : t)));
+
+  const removeTask = (id: string) => setTasks((prev) => prev.filter((t) => t.id !== id));
+
+  const clearDone = () => setTasks((prev) => prev.filter((t) => !t.done));
+
+  const visible = useMemo(
+    () => tasks.filter((t) => (filter === "all" ? true : filter === "done" ? t.done : !t.done)),
+    [tasks, filter]
+  );
+
+  const doneCount = tasks.filter((t) => t.done).length;
+
+  return (
+    <div className="min-h-screen bg-[#f6f7fb] text-[#1a2233]">
+      <div
+        className="pointer-events-none fixed inset-0"
+        style={{
+          background:
+            "radial-gradient(600px 300px at 15% -5%, color-mix(in srgb, var(--accent) 13%, transparent), transparent), radial-gradient(500px 260px at 90% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent)",
+        }}
+      />
+      <div className="relative mx-auto max-w-[640px] px-5 pb-20 pt-14">
+        <Header appName=${JSON.stringify(appName)} tagline=${JSON.stringify(tagline)} />
+        <TaskComposer onAdd={addTask} />
+        <Stats total={tasks.length} done={doneCount} />
+        <FilterBar filter={filter} onChange={setFilter} onClearDone={clearDone} hasDone={doneCount > 0} />
+        <TaskList tasks={visible} total={tasks.length} onToggle={toggleTask} onRemove={removeTask} />
+        <footer className="mt-9 text-center text-xs text-[#8a94a6]">
+          本地自动保存 · 由 Atoms Demo 多智能体团队生成
+        </footer>
+      </div>
+    </div>
+  );
+}
+`;
+
+  const header = `interface HeaderProps {
+  appName: string;
+  tagline: string;
+}
+
+export default function Header({ appName, tagline }: HeaderProps) {
+  return (
+    <header className="mb-8 text-center">
+      <div
+        className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl text-[26px] text-white"
+        style={{ background: "linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 60%, white))" }}
+      >
+        ✓
+      </div>
+      <h1 className="text-3xl font-bold tracking-tight">{appName}</h1>
+      <p className="mt-2 text-sm text-[#8a94a6]">{tagline}</p>
+    </header>
+  );
+}
+`;
+
+  const composer = `import { useState } from "react";
+
+interface TaskComposerProps {
+  onAdd: (text: string) => void;
+}
+
+export default function TaskComposer({ onAdd }: TaskComposerProps) {
+  const [text, setText] = useState("");
+
+  const submit = () => {
+    onAdd(text);
+    setText("");
+  };
+
+  return (
+    <div className="mb-6 flex gap-2.5">
+      <input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => e.key === "Enter" && submit()}
+        placeholder="要做点什么?回车快速添加"
+        className="flex-1 rounded-[14px] border border-[#e5e9f0] bg-white px-4 py-4 text-[15px] outline-none transition focus:border-[var(--accent)]"
+      />
+      <button
+        onClick={submit}
+        disabled={!text.trim()}
+        className="rounded-[14px] bg-[var(--accent)] px-6 text-[15px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
+      >
+        添加
+      </button>
+    </div>
+  );
+}
+`;
+
+  const stats = `interface StatsProps {
+  total: number;
+  done: number;
+}
+
+export default function Stats({ total, done }: StatsProps) {
+  const percent = total === 0 ? 0 : Math.round((done / total) * 100);
+  return (
+    <div className="mb-5 flex items-center gap-3 text-[13px] text-[#8a94a6]">
+      <span className="whitespace-nowrap">
+        {done}/{total} 已完成
+      </span>
+      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#e8ecf3]">
+        <div
+          className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+          style={{ width: percent + "%" }}
+        />
+      </div>
+      <span className="w-9 text-right font-medium text-[var(--accent)]">{percent}%</span>
+    </div>
+  );
+}
+`;
+
+  const filterBar = `import type { Filter } from "../types";
+
+interface FilterBarProps {
+  filter: Filter;
+  onChange: (filter: Filter) => void;
+  onClearDone: () => void;
+  hasDone: boolean;
+}
+
+const FILTERS: { key: Filter; label: string }[] = [
+  { key: "all", label: "全部" },
+  { key: "active", label: "进行中" },
+  { key: "done", label: "已完成" },
+];
+
+export default function FilterBar({ filter, onChange, onClearDone, hasDone }: FilterBarProps) {
+  return (
+    <div className="mb-4 flex gap-2">
+      {FILTERS.map((f) => (
+        <button
+          key={f.key}
+          onClick={() => onChange(f.key)}
+          className={
+            "rounded-full border px-3.5 py-1.5 text-[13px] transition " +
+            (filter === f.key
+              ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+              : "border-[#e5e9f0] bg-white text-[#8a94a6] hover:border-[var(--accent)]")
+          }
+        >
+          {f.label}
+        </button>
+      ))}
+      {hasDone && (
+        <button onClick={onClearDone} className="ml-auto text-[13px] text-[#8a94a6] hover:text-red-500">
+          清除已完成
+        </button>
+      )}
+    </div>
+  );
+}
+`;
+
+  const taskList = `import type { Task } from "../types";
+
+interface TaskListProps {
+  tasks: Task[];
+  total: number;
+  onToggle: (id: string) => void;
+  onRemove: (id: string) => void;
+}
+
+export default function TaskList({ tasks, total, onToggle, onRemove }: TaskListProps) {
+  if (tasks.length === 0) {
+    return (
+      <div className="py-12 text-center text-sm text-[#8a94a6]">
+        <div className="mb-2 text-4xl">{total === 0 ? "🌱" : "🔍"}</div>
+        {total === 0 ? "还没有任务,添加第一条,开启高效的一天" : "当前筛选下没有任务"}
+      </div>
+    );
   }
 
-  function render() {
-    const visible = tasks.filter(t => filter === 'all' || (filter === 'done') === t.done);
-    const list = $('list');
-    list.textContent = '';
-    visible.forEach(t => list.appendChild(taskNode(t)));
-    $('empty').hidden = visible.length > 0;
-    const done = tasks.filter(t => t.done).length;
-    const pct = tasks.length ? Math.round(done / tasks.length * 100) : 0;
-    $('stat-text').textContent = tasks.length + ' 个任务 · 完成 ' + done;
-    $('stat-pct').textContent = pct + '%';
-    $('bar-fill').style.width = pct + '%';
-    document.querySelectorAll('.filters [data-f]').forEach(b =>
-      b.classList.toggle('active', b.dataset.f === filter));
-  }
+  return (
+    <ul className="flex flex-col gap-2.5">
+      {tasks.map((task) => (
+        <li
+          key={task.id}
+          className="flex items-center gap-3 rounded-[14px] border border-[#edf0f5] bg-white px-4 py-3.5 shadow-sm"
+        >
+          <button
+            onClick={() => onToggle(task.id)}
+            aria-label={task.done ? "标记为未完成" : "标记为完成"}
+            className={
+              "flex h-[22px] w-[22px] flex-none items-center justify-center rounded-full border-2 text-[13px] transition " +
+              (task.done ? "border-[var(--accent)] bg-[var(--accent)] text-white" : "border-[#d5dce6] text-transparent hover:border-[var(--accent)]")
+            }
+          >
+            ✓
+          </button>
+          <span
+            className={
+              "flex-1 break-all text-[15px] " + (task.done ? "text-[#8a94a6] line-through" : "text-[#1a2233]")
+            }
+          >
+            {task.text}
+          </span>
+          <button
+            onClick={() => onRemove(task.id)}
+            aria-label="删除任务"
+            className="rounded px-1 text-[17px] text-[#c3ccd9] transition hover:bg-red-50 hover:text-red-500"
+          >
+            ×
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+`;
 
-  $('form').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const text = $('input').value.trim();
-    if (!text) return;
-    tasks.unshift({ id: Date.now().toString(36), text, done: false, createdAt: Date.now() });
-    $('input').value = '';
-    save(); render();
-  });
-
-  $('list').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-act]');
-    if (!btn) return;
-    const id = btn.closest('li').dataset.id;
-    const task = tasks.find(t => t.id === id);
-    if (!task) return;
-    if (btn.dataset.act === 'toggle') task.done = !task.done;
-    if (btn.dataset.act === 'del') tasks = tasks.filter(t => t.id !== id);
-    save(); render();
-  });
-
-  document.querySelectorAll('.filters [data-f]').forEach(b =>
-    b.addEventListener('click', () => { filter = b.dataset.f; render(); }));
-  $('clear-done').addEventListener('click', () => {
-    tasks = tasks.filter(t => !t.done); save(); render();
-  });
-
-  render();
-</script>
-</body>
-</html>`;
+  return [
+    { path: "src/types.ts", content: types },
+    { path: "src/components/Header.tsx", content: header },
+    { path: "src/components/TaskComposer.tsx", content: composer },
+    { path: "src/components/Stats.tsx", content: stats },
+    { path: "src/components/FilterBar.tsx", content: filterBar },
+    { path: "src/components/TaskList.tsx", content: taskList },
+    { path: "src/App.tsx", content: app },
+  ];
 }
