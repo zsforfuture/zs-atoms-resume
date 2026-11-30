@@ -159,9 +159,10 @@ export function saveCheckpoint(
     `INSERT INTO checkpoints (id, run_id, state, seq, artifact_versions, files_snapshot, message_cursor, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(id, runId, state, seq, artifactVersions, filesSnapshot, messageCursor, ts);
-  // 防膨胀:每个 run 仅保留最近 10 个检查点(文件快照为主要体积来源)
+  // 防膨胀:每个 run 仅保留最近 10 个检查点(文件快照为主要体积来源);
+  // 不足 10 个时 MIN(seq) 即最小 seq,seq < MIN 删除 0 行
   db.prepare(
-    `DELETE FROM checkpoints WHERE run_id = ? AND seq <= (SELECT MAX(seq) FROM (SELECT seq FROM checkpoints WHERE run_id = ? ORDER BY seq DESC LIMIT 10)) `
+    `DELETE FROM checkpoints WHERE run_id = ? AND seq < (SELECT MIN(seq) FROM (SELECT seq FROM checkpoints WHERE run_id = ? ORDER BY seq DESC LIMIT 10)) `
   ).run(runId, runId);
   return getCheckpoint(id)!;
 }
