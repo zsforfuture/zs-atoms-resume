@@ -1,5 +1,7 @@
 import type { ArtifactType, MachineState } from "@/lib/types";
 import type { Executor, ExecutorContext } from "./types";
+import { getActiveLlm } from "../../llm/client";
+import { callLlm, ExecError } from "../executors/helpers";
 
 /**
  * 项目总管(Supervisor):编排计划、门控仲裁、失败决策。
@@ -53,12 +55,47 @@ ${feedbackLine}`;
 export const supervisorExecutor: Executor = {
   role: "supervisor",
   async run(ctx) {
-    const plan = makePlanText(ctx);
+    const incremental = ctx.artifacts.some((a) => !a.superseded);
+    let plan: string | null = null;
+
+    if (getActiveLlm()) {
+      try {
+        const content = await callLlm(
+          ctx.run.id,
+          [
+            {
+              role: "system",
+              content:
+                "你是项目总管(技术总监)。根据用户需求与团队情况制定执行计划(Markdown),必须包含「# 执行计划」标题与:SOP 执行顺序(analyzing/designing/architecting/coding/reviewing/delivering 六个环节逐条说明目标)、人工确认门(G1 需求/G2 方案/G3 交付)、预算与容错说明。语言精炼,500 字内。",
+            },
+            {
+              role: "user",
+              content: `需求:${ctx.spec.prompt}\n应用名:${ctx.spec.appName}\n模式:${incremental ? "增量修订(历史已有生效产物)" : "全新构建"}${ctx.feedback ? `\n修订意见:${ctx.feedback}` : ""}`,
+            },
+          ],
+          { maxTokens: 1000, timeoutMs: 25_000 }
+        );
+        if (!content.includes("执行计划") || !content.includes("analyzing") || !content.includes("reviewing")) {
+          throw new ExecError("LLM 计划未通过结构校验(缺少标题或 SOP 环节)");
+        }
+        plan = content;
+      } catch (err) {
+        // 结构校验失败 → 状态机重试;调用失败 → 降级确定性计划
+        if (err instanceof ExecError) throw err;
+      }
+    }
+
     return {
-      artifact: { type: "plan" as ArtifactType, title: `执行计划 · ${ctx.spec.appName}`, content: plan },
-      summary: ctx.feedback
-        ? `总管已按反馈修订执行计划,开始下一轮协作。`
-        : `总管制定执行计划:${SOP_STATE_ORDER.length} 个环节、3 个确认门,现在开工。`,
+      artifact: {
+        type: "plan" as ArtifactType,
+        title: `执行计划 · ${ctx.spec.appName}`,
+        content: plan ?? makePlanText(ctx),
+      },
+      summary: plan
+        ? `总管(LLM)已制定执行计划:${SOP_STATE_ORDER.length} 个环节、3 个确认门,现在开工。`
+        : ctx.feedback
+          ? `总管已按反馈修订执行计划,开始下一轮协作。`
+          : `总管制定执行计划:${SOP_STATE_ORDER.length} 个环节、3 个确认门,现在开工。`,
     };
   },
 };

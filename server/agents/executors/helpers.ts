@@ -14,8 +14,9 @@ export class ExecError extends Error {
   }
 }
 
-/** 单轮 run 的 LLM 调用预算(防失控:重试 × 回滚 × 人工门逐步放大调用量) */
-const MAX_LLM_CALLS = 12;
+/** 单轮 run 的 LLM 调用预算(防失控:重试 × 回滚 × 人工门逐步放大调用量);
+ * 六角色全 LLM 时一轮基础 6 次调用,默认 30 次覆盖重试与返工余量 */
+const MAX_LLM_CALLS = Number(process.env.ATOMS_MAX_LLM_CALLS ?? 30);
 
 const llmCalls = new Map<string, number>();
 
