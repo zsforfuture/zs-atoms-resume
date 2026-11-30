@@ -6,6 +6,7 @@ import type { AgentRole, AppFile, Artifact, Message, Project, ProjectStatus, Ser
 import { AGENTS } from "@/lib/types";
 import ArtifactCard from "./ArtifactCard";
 import PreviewPane from "./PreviewPane";
+import ModelPicker from "./ModelPicker";
 
 export default function Workspace({
   initialProject,
@@ -131,6 +132,7 @@ export default function Workspace({
         <span className="ml-auto hidden rounded-full bg-ink-100 px-2.5 py-0.5 font-mono text-xs text-ink-500 sm:inline">
           /apps/{project.slug}
         </span>
+        <ModelPicker compact />
       </header>
 
       <div className="grid flex-1 grid-cols-1 gap-4 overflow-hidden p-4 lg:grid-cols-2">

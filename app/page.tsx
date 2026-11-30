@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import type { Project } from "@/lib/types";
+import ModelPicker from "@/components/ModelPicker";
 
 const EXAMPLES = [
   "帮我做一个待办清单应用,紫色主题,叫「今日事」",
@@ -11,32 +12,17 @@ const EXAMPLES = [
   "为我的 AI 创业产品 Nova 做一个品牌落地页,蓝色主题",
 ];
 
-interface LlmStatus {
-  configured: boolean;
-  engine: string;
-  name: string | null;
-  model: string | null;
-  hint: string;
-}
-
 export default function Home() {
   const router = useRouter();
   const [prompt, setPrompt] = useState("");
   const [creating, setCreating] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [llm, setLlm] = useState<LlmStatus | null>(null);
-  const [testResult, setTestResult] = useState("");
-  const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     fetch("/api/projects")
       .then((r) => r.json())
       .then((d) => setProjects(d.projects ?? []))
-      .catch(() => {});
-    fetch("/api/llm/status")
-      .then((r) => r.json())
-      .then(setLlm)
       .catch(() => {});
   }, []);
 
@@ -59,20 +45,6 @@ export default function Home() {
     }
   }
 
-  async function testLlm() {
-    setTesting(true);
-    setTestResult("");
-    try {
-      const res = await fetch("/api/llm/test", { method: "POST" });
-      const data = await res.json();
-      setTestResult((data.ok ? "✅ " : "⚠️ ") + data.detail + (data.latencyMs ? `(${data.latencyMs}ms)` : ""));
-    } catch {
-      setTestResult("⚠️ 自检请求失败");
-    } finally {
-      setTesting(false);
-    }
-  }
-
   return (
     <main className="min-h-screen bg-gradient-to-b from-brand-50/60 via-white to-white">
       <nav className="mx-auto flex max-w-5xl items-center px-6 py-5">
@@ -82,16 +54,7 @@ export default function Home() {
         </div>
         <span className="ml-3 rounded-full bg-brand-100 px-2.5 py-0.5 text-xs text-brand-700">多智能体应用生成</span>
         <div className="ml-auto flex items-center gap-3 text-xs text-ink-500">
-          <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 ${llm?.configured ? "border-emerald-200 text-emerald-600" : "border-ink-300/60"}`}>
-            <i className={`h-1.5 w-1.5 rounded-full ${llm?.configured ? "bg-emerald-500" : "bg-ink-300"}`} />
-            {llm?.configured ? `${llm.name} · ${llm.model}` : "内置引擎"}
-          </span>
-          <Link href="/settings" className="rounded-full border border-ink-300/60 px-3 py-1 hover:border-brand-500 hover:text-brand-600">
-            模型设置
-          </Link>
-          <button onClick={testLlm} disabled={testing} className="rounded-full border border-ink-300/60 px-3 py-1 hover:border-brand-500 hover:text-brand-600 disabled:opacity-50">
-            {testing ? "自检中…" : "LLM 自检"}
-          </button>
+          <ModelPicker />
         </div>
       </nav>
 
@@ -126,7 +89,6 @@ export default function Home() {
           </div>
         </div>
         {error && <p className="mt-3 text-sm text-red-500">{error}</p>}
-        {testResult && <p className="mt-3 text-xs text-ink-500">{testResult}</p>}
 
         <div className="mt-5 flex flex-wrap justify-center gap-2">
           {EXAMPLES.map((ex) => (
@@ -139,7 +101,9 @@ export default function Home() {
             </button>
           ))}
         </div>
-        {llm && <p className="mt-6 text-xs text-ink-300">{llm.hint}</p>}
+        <p className="mt-6 text-xs text-ink-300">
+          默认使用内置生成引擎,零配置可体验;在 .env.local 配置模型 Key 后,需求分析将由真实大模型驱动
+        </p>
       </section>
 
       {projects.length > 0 && (

@@ -1,47 +1,38 @@
-import { getActiveProvider } from "./store";
-import { protocolOf } from "./providers";
-import type { Protocol } from "./providers";
+import { findModel } from "@/lib/models";
+import type { ModelDef, ModelProtocol } from "@/lib/models";
+import { getSelectedModelId } from "./selection";
 
 /**
  * 统一 LLM 访问层:
- * - 优先使用数据库中 is_active 的 Provider(多厂商、可切换)
- * - 无配置时回退到环境变量 OPENAI_*(OpenAI 兼容),仍无则由内置引擎接管
+ * - 模型来自预置目录(lib/models.ts),当前选中项持久化在服务器
+ * - API Key 只从服务器本地环境变量读取(.env.local),不入库、不下发
  * - 协议适配:OpenAI chat/completions 与 Anthropic messages
  */
 
 export interface ActiveLlm {
-  source: "database" | "env";
+  id: string;
   name: string;
-  protocol: Protocol;
+  protocol: ModelProtocol;
   baseUrl: string;
   apiKey: string;
   model: string;
 }
 
+function resolve(def: ModelDef): ActiveLlm {
+  return {
+    id: def.id,
+    name: def.label,
+    protocol: def.protocol,
+    baseUrl: (process.env[def.envBaseUrl]?.trim() || def.baseUrl).replace(/\/$/, ""),
+    apiKey: process.env[def.envKey]?.trim() ?? "",
+    model: def.model,
+  };
+}
+
+/** 当前选中的模型;本地未配置 Key 时返回 null(流水线回退内置引擎) */
 export function getActiveLlm(): ActiveLlm | null {
-  const provider = getActiveProvider();
-  if (provider) {
-    return {
-      source: "database",
-      name: provider.name,
-      protocol: protocolOf(provider.kind),
-      baseUrl: provider.base_url.replace(/\/$/, ""),
-      apiKey: provider.api_key,
-      model: provider.model,
-    };
-  }
-  const envKey = process.env.OPENAI_API_KEY?.trim();
-  if (envKey) {
-    return {
-      source: "env",
-      name: "环境变量配置",
-      protocol: "openai",
-      baseUrl: (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, ""),
-      apiKey: envKey,
-      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-    };
-  }
-  return null;
+  const llm = resolve(findModel(getSelectedModelId()));
+  return llm.apiKey ? llm : null;
 }
 
 export interface ChatMessage {
@@ -63,7 +54,7 @@ interface ChatOptions {
 
 export async function chat(messages: ChatMessage[], opts: ChatOptions = {}, llm?: ActiveLlm): Promise<ChatResult> {
   const config = llm ?? getActiveLlm();
-  if (!config) throw new Error("LLM 未配置:请在「模型设置」中添加 Provider");
+  if (!config) throw new Error("LLM 未配置:请在 .env.local 中设置对应模型的 API Key");
 
   const { timeoutMs = 30_000, temperature = 0.7, maxTokens = 2000 } = opts;
   const controller = new AbortController();
@@ -138,10 +129,16 @@ async function anthropicChat(
     .trim();
 }
 
-/** 连通性自检:验证 Key、网络、模型可用性 */
-export async function ping(llm?: ActiveLlm): Promise<{ ok: boolean; detail: string; latencyMs?: number }> {
-  const config = llm ?? getActiveLlm();
-  if (!config) return { ok: false, detail: "未配置任何 LLM,当前使用内置生成引擎" };
+/** 连通性自检:验证指定(或当前选中)模型的 Key、网络与可用性 */
+export async function ping(modelId?: string): Promise<{ ok: boolean; detail: string; latencyMs?: number }> {
+  const def = findModel(modelId ?? getSelectedModelId());
+  const config = resolve(def);
+  if (!config.apiKey) {
+    return {
+      ok: false,
+      detail: `${def.label}:本地未配置 API Key。请在项目根目录 .env.local 添加 ${def.envKey}=你的密钥 并重启服务`,
+    };
+  }
   try {
     const result = await chat(
       [
@@ -153,11 +150,11 @@ export async function ping(llm?: ActiveLlm): Promise<{ ok: boolean; detail: stri
     );
     return {
       ok: true,
-      detail: `${config.name} · ${config.model} 响应正常:${result.content.slice(0, 60)}`,
+      detail: `${def.label} 连接正常:${result.content.slice(0, 60)}`,
       latencyMs: result.latencyMs,
     };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    return { ok: false, detail: `${config.name} 连接失败:${detail.includes("aborted") ? "请求超时" : detail}` };
+    return { ok: false, detail: `${def.label} 连接失败:${detail.includes("aborted") ? "请求超时" : detail}` };
   }
 }
