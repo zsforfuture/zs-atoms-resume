@@ -156,6 +156,29 @@ test("单文件空响应仅重试该文件,不回炉整个工程师环节", { ti
   }
 });
 
+test("工程师提交前定向修复类型错误,不进入外层 QA 返工", { timeout: 20000 }, async () => {
+  const stopMock = await startMock({ MOCK_TYPE_ERROR_ONCE: "1" });
+  const project = setupProject();
+  try {
+    const run = await startRun(project.id, { autoConfirm: true });
+    assert.ok(run);
+    await runLoop(run.id);
+
+    const final = repo.getRun(run.id)!;
+    assert.equal(final.status, "done");
+    assert.equal(final.fix_count, 0);
+    assert.equal(final.llm_call_count, 12); // 正常 10 次 + Header patch/整文件修复各 1 次
+    const states = repo.listRunSteps(run.id).filter((step) => step.status === "done").map((step) => step.state);
+    assert.ok(!states.includes("fixing"));
+    assert.equal(states.filter((state) => state === "coding").length, 1);
+    const header = repo.listAppFiles(project.id).find((file) => file.path === "src/components/Header.tsx");
+    assert.ok(header?.content.includes("Mock 应用"));
+    assert.ok(!header?.content.includes("missingRevealRef"));
+  } finally {
+    await stopMock();
+  }
+});
+
 test("坏 PRD 首次失败进入自纠,保留失败审计且无污染 Artifact", { timeout: 20000 }, async () => {
   // 单次 Reasoner 调用:总管第 1 次,需求分析师首次主调用为第 2 次
   const stopMock = await startMock({ MOCK_BAD_PRD_UNTIL: "2" });

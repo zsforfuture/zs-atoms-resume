@@ -22,11 +22,12 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: 构建并打包生产依赖(服务器只解压,不执行 npm ci)
+      - name: 构建、生产冒烟并打包生产依赖(服务器只解压,不执行 npm ci)
         run: |
           npm ci
           npm run build
           npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+          npm run smoke:production
           tar -czf "$RUNNER_TEMP/atoms-release.tar.gz" \
             .next public package.json package-lock.json node_modules
 

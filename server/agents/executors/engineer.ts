@@ -1,5 +1,11 @@
 import * as Babel from "@babel/standalone";
-import { generateCode } from "../engine";
+import {
+  formatSourceTypeDiagnostic,
+  formatSourceTypeDiagnostics,
+  generateCode,
+  typecheckSources,
+  type SourceTypeDiagnostic,
+} from "../engine";
 import { scaffold } from "../engine/templates/scaffold";
 import { productNameFromPrd } from "../engine/intent";
 import { getActiveLlm, LlmEmptyResponseError } from "../../llm/client";
@@ -259,6 +265,69 @@ async function llmCode(ctx: ExecutorContext, base: CodeFile[]): Promise<CodeFile
   return patches;
 }
 
+const MAX_TYPE_REPAIR_ROUNDS = 2;
+
+function diagnosticSetSignature(diagnostics: SourceTypeDiagnostic[]): string {
+  return diagnostics.map((diagnostic) => diagnostic.signature).sort().join("\n");
+}
+
+function reactRuntimeTypeFailure(diagnostics: SourceTypeDiagnostic[]): SourceTypeDiagnostic | undefined {
+  return diagnostics.find(
+    (diagnostic) => diagnostic.code === 7016 && /module ['"]react(?:-dom)?(?:\/[^'"]*)?['"]/.test(diagnostic.message)
+  );
+}
+
+/** 编码产物先自检再提交;修复必须收敛,环境错误不得转化为无关源码重写。 */
+async function assembleWithTypeRepair(
+  ctx: ExecutorContext,
+  base: CodeFile[]
+): Promise<{ files: CodeFile[]; repairs: number; remainingErrors: number }> {
+  let currentFiles = assembleWithLlmPatch(ctx, base, await llmCode(ctx, base));
+  let currentDiagnostics = typecheckSources(currentFiles);
+  let bestFiles = currentFiles;
+  let bestDiagnostics = currentDiagnostics;
+  let repairs = 0;
+  const seen = new Set<string>();
+
+  while (currentDiagnostics.length && repairs < MAX_TYPE_REPAIR_ROUNDS) {
+    const signature = diagnosticSetSignature(currentDiagnostics);
+    if (seen.has(signature)) break;
+    seen.add(signature);
+
+    const environmentFailure = reactRuntimeTypeFailure(currentDiagnostics);
+    if (environmentFailure) {
+      throw new ExecError(
+        `QA React 类型运行环境异常:${formatSourceTypeDiagnostic(environmentFailure)};请检查 Runtime Profile 与生产依赖,停止源码返工`
+      );
+    }
+
+    const feedback = `QA 未通过项:类型安全:TypeScript 跨文件检查失败:${formatSourceTypeDiagnostics(currentDiagnostics).join("；")}`;
+    const repairCtx: ExecutorContext = {
+      ...ctx,
+      files: currentFiles.map((file) => ({
+        ...file,
+        project_id: ctx.project.id,
+        updated_at: ctx.files.find((candidate) => candidate.path === file.path)?.updated_at ?? new Date().toISOString(),
+      })),
+      feedback,
+      scope: null,
+    };
+    const repairedFiles = assembleWithLlmPatch(repairCtx, currentFiles, await llmCode(repairCtx, currentFiles));
+    repairs += 1;
+    const repairedDiagnostics = typecheckSources(repairedFiles);
+    if (!repairedDiagnostics.length) return { files: repairedFiles, repairs, remainingErrors: 0 };
+
+    if (repairedDiagnostics.length < bestDiagnostics.length) {
+      bestFiles = repairedFiles;
+      bestDiagnostics = repairedDiagnostics;
+    }
+    currentFiles = repairedFiles;
+    currentDiagnostics = repairedDiagnostics;
+  }
+
+  return { files: bestFiles, repairs, remainingErrors: bestDiagnostics.length };
+}
+
 /**
  * 工程师:先思考实现方案,再 LLM 生成组件代码(首轮与返工统一走 LLM),工程壳由 scaffold 确定性组装。
  * - 迭代场景以现有工程文件为增量基底(而不是重新生成模板),保证第二轮改动不丢上一轮成果
@@ -277,10 +346,14 @@ export const engineerExecutor: Executor = {
 
     let files = base;
     let usedLlm = false;
+    let typeCheckSummary = "";
     if (getActiveLlm()) {
       try {
-        const patch = await llmCode(ctx, base);
-        files = assembleWithLlmPatch(ctx, base, patch);
+        const assembled = await assembleWithTypeRepair(ctx, base);
+        files = assembled.files;
+        typeCheckSummary = assembled.remainingErrors
+          ? `类型自检仍余 ${assembled.remainingErrors} 项,交 QA 复核`
+          : `类型自检通过${assembled.repairs ? `(内部修复 ${assembled.repairs} 轮)` : ""}`;
         usedLlm = true;
       } catch (err) {
         // 已配置 LLM 时不再静默降级模板代码:失败一律交状态机自纠重试 → 回滚 → 终止
@@ -308,7 +381,7 @@ export const engineerExecutor: Executor = {
       summary: `编码完成${usedLlm ? "(LLM,先思考后落地)" : "(内置引擎)"}:${files.length} 个文件共 ${files.reduce((n, f) => n + f.content.split("\n").length, 0)} 行;组件:${files
         .filter((f) => f.path.startsWith("src/components/"))
         .map((f) => f.path.replace("src/components/", ""))
-        .join("、") || "无"}`,
+        .join("、") || "无"}${typeCheckSummary ? `;${typeCheckSummary}` : ""}`,
       files,
     };
   },

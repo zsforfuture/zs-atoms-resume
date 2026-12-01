@@ -26,6 +26,11 @@ const { DEFAULT_MODEL_ID } = await import("../lib/models");
 const { createProject, deleteProject, upsertAppFile, deleteAppFile } = await import("../server/repo");
 const { workspaceDir } = await import("../server/workspace");
 const { buildSpec, generateCode, runChecks } = await import("../server/agents/engine");
+const {
+  GENERATED_PACKAGE_DEPENDENCIES,
+  GENERATED_PACKAGE_DEV_DEPENDENCIES,
+  GENERATED_REACT_CDN_VERSION,
+} = await import("../server/agents/engine/runtimeProfile");
 const { summarize } = await import("../server/agents/executors/helpers");
 
 after(() => {
@@ -74,6 +79,21 @@ test("每个项目拥有独立项目空间,生成产物按项目命名空间隔�
   assert.ok(runChecks(specA, filesA).some((c) => c.name === "项目空间隔离" && c.ok));
 });
 
+test("生成工程依赖与 QA 运行时契约一致", () => {
+  const spec = buildSpec("生成一个蓝色待办事项应用");
+  const files = generateCode(spec);
+  const pkg = JSON.parse(files.find((file) => file.path === "package.json")!.content);
+  const preview = files.find((file) => file.path === "preview.html")!.content;
+  const qaReactTypes = JSON.parse(
+    readFileSync(path.resolve("node_modules/atoms-react-18-types/package.json"), "utf8")
+  );
+  assert.deepEqual(pkg.dependencies, GENERATED_PACKAGE_DEPENDENCIES);
+  assert.deepEqual(pkg.devDependencies, GENERATED_PACKAGE_DEV_DEPENDENCIES);
+  assert.ok(preview.includes(`react@${GENERATED_REACT_CDN_VERSION}/`));
+  assert.match(GENERATED_PACKAGE_DEV_DEPENDENCIES["@types/react"], /^\^18\./);
+  assert.equal(qaReactTypes.version.split(".")[0], "18");
+});
+
 test("QA 对真实 TSX 语法与模块化即时预览执行硬校验", () => {
   const spec = buildSpec("生成一个蓝色待办事项应用");
   const files = generateCode(spec);
@@ -101,6 +121,24 @@ test("QA 捕获语法正确但跨文件导入导出漂移的 TypeScript 错误",
   assert.equal(typeCheck?.ok, false);
   assert.match(typeCheck?.detail ?? "", /src\/App\.tsx/);
   assert.match(typeCheck?.detail ?? "", /storageKey/);
+});
+
+test("QA 使用与生成工程一致的 React 18 Ref 类型", () => {
+  const spec = buildSpec("生成一个蓝色待办事项应用");
+  const files = [
+    ...generateCode(spec),
+    {
+      path: "src/hooks/useReveal.ts",
+      content: `import { useRef, type RefObject } from "react";
+export interface UseRevealResult<T extends HTMLElement> { ref: RefObject<T>; }
+export function useReveal<T extends HTMLElement>(): UseRevealResult<T> {
+  return { ref: useRef<T>(null) };
+}
+`,
+    },
+  ];
+  const typeCheck = runChecks(spec, files).find((check) => check.name === "类型安全");
+  assert.equal(typeCheck?.ok, true, typeCheck?.detail);
 });
 
 test("IDE 编辑与删除只同步本项目工作区,删除项目清理其工作区", () => {

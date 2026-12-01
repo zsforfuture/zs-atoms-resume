@@ -4,7 +4,7 @@
  *
  * 故障注入:
  *   MOCK_FAIL_ALWAYS=1 / MOCK_FAIL_AT=2
- *   MOCK_BAD_PRD_UNTIL=3 / MOCK_BROKEN_CODE=1
+ *   MOCK_BAD_PRD_UNTIL=3 / MOCK_BROKEN_CODE=1 / MOCK_TYPE_ERROR_ONCE=1
  *   MOCK_USAGE=0                 不返回 usage,验证保守估算
  *   MOCK_NON_STREAM=1            流式请求也返回完整 JSON
  *   MOCK_UNSUPPORTED_STREAM_USAGE=1  明确拒绝 stream_options.include_usage
@@ -18,6 +18,8 @@ const failAlways = process.env.MOCK_FAIL_ALWAYS === "1";
 const failAt = Number(process.env.MOCK_FAIL_AT || 0);
 const badPrdUntil = Number(process.env.MOCK_BAD_PRD_UNTIL || 0);
 const brokenCode = process.env.MOCK_BROKEN_CODE === "1";
+const typeErrorOnce = process.env.MOCK_TYPE_ERROR_ONCE === "1";
+let typeErrorPending = typeErrorOnce;
 const supervisorState = process.env.MOCK_SUPERVISOR_STATE || "";
 const emptyTarget = process.env.MOCK_EMPTY_TARGET || "";
 const emptiedTargets = new Set();
@@ -100,6 +102,9 @@ function responseFor(reqBody, system) {
       .map((message) => message.content)
       .join("\n");
     const target = userText.match(/本次目标文件:(src\/[\w./-]+\.(?:tsx|ts))/)?.[1];
+    if (typeErrorOnce && userText.includes("TypeScript 跨文件检查失败") && target !== "src/components/Header.tsx") {
+      throw new Error(`类型返工命中了非诊断文件:${target ?? "未知"}`);
+    }
     // patch 协议验证(仅当请求携带 diff 格式说明):App/Footer 返回真实 hunks,其余文件返回整文件走回退路径
     if (userText.includes("最小 diff hunks")) {
       if (target === "src/App.tsx") {
@@ -119,6 +124,9 @@ function responseFor(reqBody, system) {
       if (target === emptyTarget && !emptiedTargets.has(target)) {
         emptiedTargets.add(target);
         content = "";
+      } else if (typeErrorPending && target === "src/components/Header.tsx") {
+        typeErrorPending = false;
+        content = '--- FILE: src/components/Header.tsx ---\n```tsx\nexport default function Header() { return <h1>{missingRevealRef}</h1>; }\n```';
       } else {
         content = `--- FILE: ${file.path} ---\n\`\`\`tsx\n${file.content}\n\`\`\``;
       }

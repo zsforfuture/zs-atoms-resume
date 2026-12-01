@@ -1,4 +1,9 @@
 import type { AppSpec } from "../intent";
+import {
+  GENERATED_PACKAGE_DEPENDENCIES,
+  GENERATED_PACKAGE_DEV_DEPENDENCIES,
+  GENERATED_REACT_CDN_VERSION,
+} from "../runtimeProfile";
 
 /**
  * 工程脚手架:同一套 TSX 组件源码 → 两种产物形态(仿 Atoms 双模式)。
@@ -37,16 +42,8 @@ function pkgJson(spec: AppSpec): string {
       version: "0.1.0",
       type: "module",
       scripts: { dev: "vite --host", build: "vite build", preview: "vite preview" },
-      dependencies: { react: "^18.3.1", "react-dom": "^18.3.1" },
-      devDependencies: {
-        "@types/react": "^18.3.12",
-        "@types/react-dom": "^18.3.1",
-        "@vitejs/plugin-react": "^4.3.4",
-        typescript: "^5.7.2",
-        vite: "^5.4.11",
-        tailwindcss: "^4.0.0",
-        "@tailwindcss/vite": "^4.0.0",
-      },
+      dependencies: { ...GENERATED_PACKAGE_DEPENDENCIES },
+      devDependencies: { ...GENERATED_PACKAGE_DEV_DEPENDENCIES },
     },
     null,
     2
@@ -147,8 +144,8 @@ function previewHtml(spec: AppSpec, components: ComponentFile[]): string {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${spec.appName} · 即时预览</title>
-<script crossorigin="anonymous" src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
-<script crossorigin="anonymous" src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script crossorigin="anonymous" src="https://unpkg.com/react@${GENERATED_REACT_CDN_VERSION}/umd/react.production.min.js"></script>
+<script crossorigin="anonymous" src="https://unpkg.com/react-dom@${GENERATED_REACT_CDN_VERSION}/umd/react-dom.production.min.js"></script>
 <script crossorigin="anonymous" src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
 <!-- Tailwind 浏览器构建自托管(同源加载绕开 COEP 限制);本地 file:// 打开时回退 unpkg(带 CORP 头) -->
 <script src="/vendor/tailwind.js" onerror="var s=document.createElement('script');s.crossOrigin='anonymous';s.src='https://unpkg.com/@tailwindcss/browser@4/dist/index.global.js';document.head.appendChild(s);"></script>

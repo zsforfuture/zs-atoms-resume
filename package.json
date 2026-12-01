@@ -11,13 +11,15 @@
     "build": "next build",
     "start": "next start",
     "test": "tsx --test tests/*.test.ts",
-    "verify:preview": "node --no-experimental-webstorage --experimental-strip-types scripts/verify-preview.mjs"
+    "verify:preview": "tsx scripts/verify-preview.mjs",
+    "smoke:production": "node scripts/production-smoke.mjs"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@webcontainer/api": "^1.6.4",
+    "atoms-react-18-types": "npm:@types/react@^18.3.12",
     "fflate": "^0.8.3",
     "mammoth": "^1.13.0",
     "monaco-editor": "^0.58.0",

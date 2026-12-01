@@ -8,6 +8,7 @@ import { notesTemplate } from "./templates/notes";
 import { landingTemplate } from "./templates/landing";
 import { appTemplate } from "./templates/app";
 import { scaffold } from "./templates/scaffold";
+import { QA_TYPESCRIPT_PATHS } from "./runtimeProfile";
 
 export { buildSpec };
 export type { AppSpec };
@@ -127,8 +128,27 @@ export interface QaCheck {
   detail: string;
 }
 
+export interface SourceTypeDiagnostic {
+  file: string;
+  line: number;
+  column: number;
+  code: number;
+  message: string;
+  signature: string;
+}
+
+export function formatSourceTypeDiagnostic(diagnostic: SourceTypeDiagnostic): string {
+  return `${diagnostic.file}:${diagnostic.line}:${diagnostic.column} TS${diagnostic.code} ${diagnostic.message}`;
+}
+
+export function formatSourceTypeDiagnostics(diagnostics: SourceTypeDiagnostic[], limit = 20): string[] {
+  return diagnostics.slice(0, limit).map(formatSourceTypeDiagnostic).concat(
+    diagnostics.length > limit ? [`另有 ${diagnostics.length - limit} 项类型错误未展开`] : []
+  );
+}
+
 /** 在内存文件集上运行真实 TypeScript 项目检查,捕获 Babel 无法发现的跨文件接口漂移。 */
-function typecheckSources(files: { path: string; content: string }[]): string[] {
+export function typecheckSources(files: { path: string; content: string }[]): SourceTypeDiagnostic[] {
   const sources = new Map(
     files
       .filter((file) => /^src\/[\w./-]+\.(?:tsx|ts)$/.test(file.path))
@@ -136,11 +156,14 @@ function typecheckSources(files: { path: string; content: string }[]): string[] 
   );
   if (!sources.size) return [];
 
+  // 内存工程使用 scaffold 声明的 React 18 核心类型,不能混入平台 React 19 的 Ref 契约。
   const options: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2020,
     lib: ["lib.es2020.d.ts", "lib.dom.d.ts", "lib.dom.iterable.d.ts"],
     module: ts.ModuleKind.ESNext,
     moduleResolution: ts.ModuleResolutionKind.Bundler,
+    baseUrl: process.cwd(),
+    paths: QA_TYPESCRIPT_PATHS,
     jsx: ts.JsxEmit.ReactJSX,
     strict: true,
     skipLibCheck: true,
@@ -173,12 +196,20 @@ function typecheckSources(files: { path: string; content: string }[]): string[] 
   const diagnostics = ts.getPreEmitDiagnostics(program).filter(
     (diagnostic) => diagnostic.file && sources.has(normalize(diagnostic.file.fileName))
   );
-  return diagnostics.slice(0, 20).map((diagnostic) => {
+  return diagnostics.map((diagnostic) => {
     const file = diagnostic.file!;
     const position = file.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
-    const location = `${path.relative(process.cwd(), file.fileName)}:${position.line + 1}:${position.character + 1}`;
-    return `${location} TS${diagnostic.code} ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`;
-  }).concat(diagnostics.length > 20 ? [`另有 ${diagnostics.length - 20} 项类型错误未展开`] : []);
+    const fileName = path.relative(process.cwd(), file.fileName);
+    const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, " ");
+    return {
+      file: fileName,
+      line: position.line + 1,
+      column: position.character + 1,
+      code: diagnostic.code,
+      message,
+      signature: `${fileName} TS${diagnostic.code} ${message}`,
+    };
+  });
 }
 
 /** QA 结构化检查:供状态机判定 pass/fail(报告文本由 reviewCode 生成) */
@@ -199,7 +230,9 @@ export function runChecks(spec: AppSpec, files: { path: string; content: string 
     }
   }
   const previewReady = preview.includes("Babel.transform") && preview.includes("react@18") && preview.includes("transform-modules-commonjs");
-  const typeErrors = sourceError ? ["先修复 TSX 语法错误再执行类型检查"] : typecheckSources(files);
+  const typeErrors = sourceError
+    ? ["先修复 TSX 语法错误再执行类型检查"]
+    : formatSourceTypeDiagnostics(typecheckSources(files));
   return [
     { name: "工程配置完整", ok: pkg.includes('"dev"') && files.some((f) => f.path === "vite.config.ts"), detail: "package.json 含 dev 脚本与 Vite 配置" },
     { name: "入口组件存在", ok: appTsx.includes("export default function App"), detail: "src/App.tsx 导出根组件" },
