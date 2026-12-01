@@ -50,7 +50,10 @@ function clip(text: string): { text: string; truncated: boolean } {
 async function describeImage(mime: string, buf: Buffer): Promise<string> {
   const llm = getActiveLlm();
   if (!llm || llm.protocol !== "openai") return "";
-  const model = llm.vendor === "DeepSeek" ? "deepseek-flash" : llm.vendor === "OpenAI" ? "gpt-4o-mini" : "";
+  // 由模型名/网关地址推断厂商(不依赖 ActiveLlm 扩展字段,兼容不同版本 LLM 客户端)
+  const isDeepSeek = llm.model.startsWith("deepseek") || llm.baseUrl.includes("deepseek");
+  const isOpenAI = llm.model.startsWith("gpt") || llm.baseUrl.includes("openai");
+  const model = isDeepSeek ? "deepseek-flash" : isOpenAI ? "gpt-4o-mini" : "";
   if (!model) return "";
   try {
     const res = await fetch(`${llm.baseUrl}/chat/completions`, {
