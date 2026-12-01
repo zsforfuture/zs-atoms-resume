@@ -1,4 +1,4 @@
-import type { ArtifactType, MachineState } from "@/lib/types";
+import type { ArtifactType, MachineState, RunScope } from "@/lib/types";
 import { parseRunBudgetPolicy } from "@/lib/types";
 import type { Executor, ExecutorContext } from "./types";
 import { getActiveLlm } from "../../llm/client";
@@ -50,6 +50,42 @@ export function inferContinueState(ctx: ExecutorContext): MachineState {
   if (!active("architecture")) return "architecting";
   if (ctx.files.length === 0) return "coding";
   return "reviewing";
+}
+
+/** 允许作为影响范围目标的工程组件路径(与工程师 sanitizeComponents 的边界一致) */
+const SCOPE_PATH = /^src\/[\w./-]+\.(tsx|ts)$/;
+const SCOPE_EXCLUDED = new Set(["src/main.tsx", "src/storage.ts"]);
+const MAX_SCOPE_FILES = 12;
+
+/**
+ * 清洗总管 LLM 输出的影响范围:
+ * - mode 必须为 full/incremental;files 必须全部是合法工程组件路径(去重、上限 12);
+ * - incremental 只保留现存文件交集,交集为空则整体弃用(退化为全量,保证编码仍有目标);
+ * - 任何非法输入一律返回 null,行为退化等同现状,绝不抛错。
+ */
+export function sanitizeScope(raw: unknown, ctx: ExecutorContext): RunScope | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Partial<RunScope>;
+  if (candidate.mode !== "full" && candidate.mode !== "incremental") return null;
+  if (!Array.isArray(candidate.files)) return null;
+  const files = [
+    ...new Set(candidate.files.filter((file): file is string => typeof file === "string")),
+  ].filter((path) => SCOPE_PATH.test(path) && !SCOPE_EXCLUDED.has(path)).slice(0, MAX_SCOPE_FILES);
+  if (candidate.mode === "incremental") {
+    const existing = new Set(ctx.files.map((file) => file.path));
+    const narrowed = files.filter((path) => existing.has(path));
+    if (!narrowed.length) return null;
+    return {
+      mode: "incremental",
+      files: narrowed,
+      reason: typeof candidate.reason === "string" ? candidate.reason.slice(0, 120) || undefined : undefined,
+    };
+  }
+  return {
+    mode: "full",
+    files: [],
+    reason: typeof candidate.reason === "string" ? candidate.reason.slice(0, 120) || undefined : undefined,
+  };
 }
 
 /** 项目状态盘点:给总管 LLM 决定「继续做什么」的事实基础 */
@@ -123,7 +159,7 @@ const THINK_SYSTEM =
   "你是项目总管(Orion)。这是内部思考阶段:基于项目总需求、历史对话与本轮指令,盘点项目状态,判断需求是否已满足、哪些 SOP 环节已有合格产物可以跳过、本轮应当从哪个环节继续、具体要做什么(落到功能点与文件,不要泛泛而谈)。只输出思考本身,500 字以内,不要输出执行计划。";
 
 const PLAN_SYSTEM =
-  "你是项目总管(Orion)。基于你的内部思考与项目状态,输出本轮执行计划(Markdown),以「# 执行计划」为标题。计划必须围绕用户的真实需求展开,禁止照搬流程模板:①需求理解——用一两句话复述你要解决什么问题、核心功能点是什么;②本轮动作——逐个环节说明具体做什么(落到功能点/文件/修改点),对已有合格产物而跳过的环节说明跳过原因;③主要风险与验收关注点。不要罗列预算数字与确认门流程(系统另行展示)。最后一行单独输出 JSON:{\"continue_state\":\"<第一个未完成环节>\"},取值必须来自 analyzing/designing/architecting/coding/reviewing/delivering;若项目已满足需求无需再构建,输出 delivering。全文 600 字内。";
+  "你是项目总管(Orion)。基于你的内部思考与项目状态,输出本轮执行计划(Markdown),以「# 执行计划」为标题。计划必须围绕用户的真实需求展开,禁止照搬流程模板:①需求理解——用一两句话复述你要解决什么问题、核心功能点是什么;②本轮动作——逐个环节说明具体做什么(落到功能点/文件/修改点),对已有合格产物而跳过的环节说明跳过原因;③主要风险与验收关注点。不要罗列预算数字与确认门流程(系统另行展示)。最后一行单独输出 JSON,格式:{\"continue_state\":\"<第一个未完成环节>\",\"scope\":{\"mode\":\"full|incremental\",\"files\":[\"src/xx.tsx\"],\"reason\":\"一句话\"}}。continue_state 取值必须来自 analyzing/designing/architecting/coding/reviewing/delivering;若项目已满足需求无需再构建,输出 delivering。scope 用于判定影响范围:若是增量诉求(bug 修复/小功能),mode 必须为 incremental 且 files 必须列出「项目状态盘点」中现存、需要修改的工程文件路径(仅 src/ 下现有 .tsx/.ts,不要列清单外文件);若为全新构建或需整体重构,输出 mode=full(files 可为空数组)。files 不允许包含 src/main.tsx、src/storage.ts。全文 600 字内。";
 
 export const supervisorExecutor: Executor = {
   role: "supervisor",
@@ -139,6 +175,7 @@ export const supervisorExecutor: Executor = {
     const firstGap = inferContinueState(ctx);
     let decision = firstGap;
     let corrected: string | null = null;
+    let scope: RunScope | null = null;
 
     if (getActiveLlm()) {
       try {
@@ -166,7 +203,7 @@ export const supervisorExecutor: Executor = {
         if (!content.includes("执行计划")) {
           throw new ExecError("LLM 计划未通过结构校验(缺少「执行计划」标题)");
         }
-        const parsed = extractJson(content) as { continue_state?: string } | null;
+        const parsed = extractJson(content) as { continue_state?: string; scope?: unknown } | null;
         const decided = parsed?.continue_state;
         if (decided != null) {
           if (!CONTINUE_STATES.includes(decided as MachineState)) {
@@ -180,6 +217,8 @@ export const supervisorExecutor: Executor = {
             decision = decided as MachineState;
           }
         }
+        // 影响范围判定:解析失败/非法一律退化为 null(等同现状全量)由执行层兜底,绝不因 scope 抛错
+        scope = sanitizeScope(parsed?.scope, ctx);
         plan = content;
       } catch (err) {
         // 已配置 LLM 时不再静默降级模板计划:失败一律交状态机自纠重试 → 回滚 → 终止
@@ -212,6 +251,7 @@ export const supervisorExecutor: Executor = {
               plan ? `;${summarize(plan) || "计划已生成"}` : ",已跳过已完成环节"
             }`,
       nextState: decision,
+      scope,
     };
   },
 };

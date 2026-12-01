@@ -13,6 +13,7 @@ import {
   selectFileContext,
 } from "../context";
 import { extractComponentPlan } from "./architect";
+import { applyUnifiedHunks, parsePatchResponse, PatchError, PATCH_GUIDE } from "./patches";
 import type { Executor, ExecutorContext } from "../machine/types";
 
 type CodeFile = { path: string; content: string };
@@ -89,6 +90,9 @@ const CODE_SYSTEM = `你是资深前端工程师。基于需求与技术方案(�
 \`\`\`
 每次调用只生成用户指定的「本次目标文件」,禁止同时输出其他文件;只允许 src/ 下组件源码(App.tsx、components/*.tsx、types.ts 以及架构明确要求的其他 src/*.ts)。硬性约定:React 18 + TSX;组件文件默认导出,纯 TS 模块按架构导出命名接口;只允许依赖 react 与相对路径组件;样式用 Tailwind 静态类名(禁止动态拼接),主题色用 var(--accent);数据用 localStorage 持久化,且所有存储键必须通过 storageKey() 生成(从 ./storage 或 ../storage 导入,如 localStorage.setItem(storageKey("items"), ...)),严禁写死全局 key——不同项目共享浏览器存储,必须按项目空间隔离;代码完整可编译,不使用 dangerouslySetInnerHTML。完整文件集共同覆盖 PRD 的全部 P0 功能,当前文件只承担架构分配给它的职责,不得在单个文件中重复实现其他模块;App.tsx 只负责组合模块与轻量交互,复杂规则放入对应引擎或 Hook。界面文案与应用主题一致。内部推理只快速确定本文件接口与关键逻辑,不要推演或预写其他文件,随即直接输出当前文件的完整代码块。`;
 
+/** patch 模式(第 1 次调用):既有文件的最小 diff 输出契约;模型不遵循时由调用方回退整文件契约 */
+const PATCH_SYSTEM = `你是资深前端工程师。本次任务是对既有文件做最小改动,严格输出统一 diff hunks 格式(见用户消息中的格式说明),不要输出完整文件、不要输出 JSON。若改动涉及文件整体结构重写,直接输出整文件契约(--- FILE: 路径 --- 后接完整代码块)。`;
+
 /** LLM 生成/修复组件代码,统一逐文件代码块契约;结构问题抛 ExecError 交状态机重试 */
 async function llmCode(ctx: ExecutorContext, base: CodeFile[], thinking: string): Promise<CodeFile[]> {
   const { spec, feedback } = ctx;
@@ -119,6 +123,11 @@ async function llmCode(ctx: ExecutorContext, base: CodeFile[], thinking: string)
     `最新生效架构:${NEWLINE}${architectureSelection.text}`,
     `文件清单(需全部覆盖):${NEWLINE}${manifest}`,
     changeRequest ? `修改意见:${changeRequest}` : "",
+    ctx.scope?.mode === "incremental"
+      ? `影响范围判定(仅修改这些文件,不要改动列表之外的文件):${NEWLINE}${ctx.scope.files.join("、")}${
+          ctx.scope.reason ? `;判定依据:${ctx.scope.reason}` : ""
+        }`
+      : "",
     existingFiles.length
       ? `按完整文件选择的当前组件代码(增量修改基底,无对应文件则由你新建):${NEWLINE}${fileSelection.text}`
       : "首次构建:直接依据 PRD 与架构创建全部组件,不要参考或复述任何内置模板代码。",
@@ -128,56 +137,113 @@ async function llmCode(ctx: ExecutorContext, base: CodeFile[], thinking: string)
   const plannedTargets = [...new Set([...plan, ...existingFiles.map((file) => file.path)])];
   const allTargets = plannedTargets.length ? plannedTargets : sanitizeComponents(base).map((file) => file.path);
   const feedbackTargets = changeRequest ? allTargets.filter((target) => changeRequest.includes(target)) : [];
-  const targets = feedbackTargets.length ? feedbackTargets : allTargets;
+  // 总管影响范围判定(scope incremental)优先:仅改判定文件,并与现存合法组件路径求交(空则回退现状推导)
+  const scopeTargets = ctx.scope?.mode === "incremental"
+    ? ctx.scope.files.filter((path) => existingFiles.some((file) => file.path === path))
+    : [];
+  const targets = scopeTargets.length ? scopeTargets : feedbackTargets.length ? feedbackTargets : allTargets;
   const patches: CodeFile[] = [];
   for (const target of targets) {
     const currentTarget = existingFiles.find((candidate) => candidate.path === target);
     let file: CodeFile | null = null;
-    // 空响应、结构不完整或语法截断都只重试当前文件;QA 指明文件时也只修复对应文件
-    for (const maxTokens of [12_000, 16_000]) {
+    let patchHint = "";
+
+    // ①既有文件先走最小 diff(1 次调用):响应未命中 patch 形态 / hunk 应用失败 / 空响应
+    //   → 回退 ②整文件;新文件 diff 无意义,恒走 ②。每个文件 LLM 调用仍以 2 次封顶,预算结构不变。
+    if (currentTarget) {
       try {
         ctx.stream.phase("generating");
         const raw = await callLlmStream(
           ctx.run.id,
           [
-            { role: "system", content: CODE_SYSTEM },
+            { role: "system", content: PATCH_SYSTEM },
             {
               role: "user",
               content: [
                 ...userParts,
-                `本次目标文件:${target}`,
-                currentTarget
-                  ? `当前目标文件完整内容(必须在此基础上修改,不得因共享上下文截断而猜测其接口):${NEWLINE}${currentTarget.content}`
-                  : "当前目标文件尚不存在,按架构与其他模块的导出契约新建。",
-                `只生成 ${target} 的完整内容,确保与文件清单中的其他模块接口一致;禁止输出第二个文件。`,
+                `本次目标文件:${target}(只输出该文件的最小 diff hunks,不得重写无关代码;禁止输出第二个文件)`,
+                PATCH_GUIDE,
+                `当前目标文件完整内容(diff 基底,上下文行必须逐字来自该内容,禁止猜测其余部分):${NEWLINE}${currentTarget.content}`,
               ].join(`${NEWLINE}${NEWLINE}`),
             },
           ],
           {
-            maxTokens,
+            maxTokens: 8000,
             timeoutMs: 90_000,
             totalTimeoutMs: 180_000,
-            // 原始代码不过正文通道(避免与最终 src/App.tsx 产物混淆),仅透传思考
+            // 原始代码不过正文通道,仅透传思考
             onThinking: (d) => ctx.stream.thinking(d),
           }
         );
         ctx.stream.phase("validating");
-        const parsed = parseCodeFiles(raw.content, [target]);
-        const candidate = parsed.length === 1 ? parsed[0] : null;
-        if (!candidate || candidate.path !== target || !candidate.content.trim()) {
-          throw new ExecError(`LLM 代码输出未通过结构校验(目标 ${target},FILE 标记或代码块缺失/为空)`);
+        const parsedPatch = parsePatchResponse(raw.content, [target]);
+        const filePatch = parsedPatch?.get(target);
+        if (filePatch) {
+          const updated = applyUnifiedHunks(currentTarget.content, filePatch.hunks);
+          try {
+            Babel.transform(updated, { filename: target, presets: ["react", "typescript"] });
+          } catch (err) {
+            const message = err instanceof Error ? err.message.split("\n")[0] : String(err);
+            throw new ExecError(`最小 diff 应用后未通过 TSX 语法校验(目标 ${target}):${message}`);
+          }
+          file = { path: target, content: updated };
         }
-        try {
-          Babel.transform(candidate.content, { filename: target, presets: ["react", "typescript"] });
-        } catch (err) {
-          const message = err instanceof Error ? err.message.split("\n")[0] : String(err);
-          throw new ExecError(`LLM 代码输出未通过 TSX 语法校验(目标 ${target}):${message}`);
-        }
-        file = candidate;
-        break;
       } catch (err) {
-        const retryable = err instanceof LlmEmptyResponseError || err instanceof ExecError;
-        if (!retryable || maxTokens === 16_000) throw err;
+        // patch 协议兜底:不遵循 diff 格式 / hunk 应用失败 / 空响应 → 回退整文件,反馈随 ② 注入
+        if (!(err instanceof PatchError || err instanceof LlmEmptyResponseError || err instanceof ExecError)) throw err;
+        patchHint = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    // ②整文件通道(新文件恒走此路;patch 回退仅剩 1 次调用):CODE_SYSTEM 原契约与校验不变
+    if (!file) {
+      // 空响应、结构不完整或语法截断都只重试当前文件;QA 指明文件时也只修复对应文件
+      for (const maxTokens of currentTarget ? [16_000] : [12_000, 16_000]) {
+        try {
+          ctx.stream.phase("generating");
+          const raw = await callLlmStream(
+            ctx.run.id,
+            [
+              { role: "system", content: CODE_SYSTEM },
+              {
+                role: "user",
+                content: [
+                  ...userParts,
+                  `本次目标文件:${target}`,
+                  currentTarget
+                    ? `当前目标文件完整内容(必须在此基础上修改,不得因共享上下文截断而猜测其接口):${NEWLINE}${currentTarget.content}`
+                    : "当前目标文件尚不存在,按架构与其他模块的导出契约新建。",
+                  patchHint ? `上一轮最小 diff 未通过(${patchHint}),请忽略 diff 要求,直接输出完整文件内容。` : "",
+                  `只生成 ${target} 的完整内容,确保与文件清单中的其他模块接口一致;禁止输出第二个文件。`,
+                ].join(`${NEWLINE}${NEWLINE}`),
+              },
+            ],
+            {
+              maxTokens,
+              timeoutMs: 90_000,
+              totalTimeoutMs: 180_000,
+              // 原始代码不过正文通道(避免与最终 src/App.tsx 产物混淆),仅透传思考
+              onThinking: (d) => ctx.stream.thinking(d),
+            }
+          );
+          ctx.stream.phase("validating");
+          const parsed = parseCodeFiles(raw.content, [target]);
+          const candidate = parsed.length === 1 ? parsed[0] : null;
+          if (!candidate || candidate.path !== target || !candidate.content.trim()) {
+            throw new ExecError(`LLM 代码输出未通过结构校验(目标 ${target},FILE 标记或代码块缺失/为空)`);
+          }
+          try {
+            Babel.transform(candidate.content, { filename: target, presets: ["react", "typescript"] });
+          } catch (err) {
+            const message = err instanceof Error ? err.message.split("\n")[0] : String(err);
+            throw new ExecError(`LLM 代码输出未通过 TSX 语法校验(目标 ${target}):${message}`);
+          }
+          file = candidate;
+          break;
+        } catch (err) {
+          const retryable = err instanceof LlmEmptyResponseError || err instanceof ExecError;
+          if (!retryable || maxTokens === 16_000) throw err;
+        }
       }
     }
     if (!file) throw new ExecError(`LLM 代码输出为空(目标 ${target})`);

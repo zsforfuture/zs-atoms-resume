@@ -103,6 +103,16 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id, seq);
+CREATE TABLE IF NOT EXISTS app_versions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  run_id TEXT,
+  title TEXT NOT NULL,
+  summary TEXT,
+  files_snapshot TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_app_versions_project ON app_versions(project_id, created_at);
 CREATE TABLE IF NOT EXISTS run_steps (
   id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,

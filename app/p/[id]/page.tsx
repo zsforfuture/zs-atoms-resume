@@ -4,6 +4,7 @@ import {
   getProject,
   latestCheckpoint,
   listAppFiles,
+  listAppVersions,
   listArtifacts,
   listLlmCalls,
   listMessages,
@@ -29,6 +30,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
     messages: listMessages(id),
     artifacts: listArtifacts(id),
     files: listAppFiles(id),
+    versions: listAppVersions(id),
     activeRun,
     runs,
     run: selectedRun,
@@ -49,6 +51,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
       initialSteps={snapshot.steps}
       initialLlmCalls={snapshot.llmCalls}
       initialCheckpoint={snapshot.checkpoint}
+      initialVersions={snapshot.versions}
     />
   );
 }

@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import { buildSpec } from "../server/agents/engine";
 import { buildHistoryText } from "../server/agents/context";
 import { productNameFromPrd } from "../server/agents/engine/intent";
-import type { Message } from "../lib/types";
+import { sanitizeScope } from "../server/agents/machine/supervisor";
+import type { ExecutorContext } from "../server/agents/machine/types";
+import type { AppFile, Message } from "../lib/types";
+
+/** 仅构造 sanitizeScope 依赖的 files 字段的最小执行上下文 */
+function scopeCtx(paths: string[]): ExecutorContext {
+  return { files: paths.map((path) => ({ path, content: "" } as AppFile)) } as ExecutorContext;
+}
 
 function message(patch: Partial<Message>): Message {
   return {
@@ -67,4 +74,57 @@ test("历史对话按新→旧裁剪保留最近指令,并标记更早省略", (
   const truncated = buildHistoryText(longChain, 200);
   assert.ok(truncated.includes("更早的"));
   assert.ok(truncated.startsWith("历史对话("));
+});
+
+test("总管影响范围清洗:增量清单与现存文件求交、去重并过滤保护文件", () => {
+  const ctx = scopeCtx(["src/App.tsx", "src/components/Header.tsx", "src/types.ts"]);
+  const scope = sanitizeScope(
+    {
+      mode: "incremental",
+      files: [
+        "src/App.tsx",
+        "src/App.tsx",
+        "src/main.tsx", // 工程壳保护文件,过滤
+        "src/storage.ts", // 项目空间存储助手,过滤
+        "src/vite-env.d.ts", // 非法扩展名,过滤
+        "src/components/Header.tsx",
+      ],
+      reason: "只改头部样式",
+    },
+    ctx
+  );
+  assert.deepEqual(scope, {
+    mode: "incremental",
+    files: ["src/App.tsx", "src/components/Header.tsx"],
+    reason: "只改头部样式",
+  });
+});
+
+test("总管影响范围清洗:文件数超上限截断为 12 个", () => {
+  const paths = Array.from({ length: 15 }, (_, i) => `src/components/C${i}.tsx`);
+  const scope = sanitizeScope({ mode: "incremental", files: paths }, scopeCtx(paths));
+  assert.ok(scope);
+  assert.equal(scope.mode, "incremental");
+  assert.equal(scope.files.length, 12);
+});
+
+test("总管影响范围清洗:增量交集为空/非法 mode/非数组 files 一律退化为 null", () => {
+  // 增量清单与现存文件无交集 → null(编码环节仍需有目标)
+  assert.equal(sanitizeScope({ mode: "incremental", files: ["src/App.tsx"] }, scopeCtx(["src/types.ts"])), null);
+  // mode 非法 → null
+  assert.equal(sanitizeScope({ mode: "tiny", files: ["src/App.tsx"] }, scopeCtx(["src/App.tsx"])), null);
+  // files 缺失/非数组 → null
+  assert.equal(sanitizeScope({ mode: "incremental" }, scopeCtx(["src/App.tsx"])), null);
+  assert.equal(sanitizeScope({ mode: "incremental", files: "src/App.tsx" }, scopeCtx(["src/App.tsx"])), null);
+  // 非对象输入 → null
+  assert.equal(sanitizeScope(null, scopeCtx(["src/App.tsx"])), null);
+  assert.equal(sanitizeScope("incremental", scopeCtx(["src/App.tsx"])), null);
+});
+
+test("总管影响范围清洗:full 模式保留模式与依据,但不携带文件清单", () => {
+  const scope = sanitizeScope(
+    { mode: "full", files: ["src/App.tsx"], reason: "整体重构" },
+    scopeCtx(["src/App.tsx"])
+  );
+  assert.deepEqual(scope, { mode: "full", files: [], reason: "整体重构" });
 });

@@ -140,6 +140,14 @@ export interface LlmCallRecord {
   ended_at: string | null;
 }
 
+/** 一轮运行的影响范围判定(仅 planning 环节的总管填写;null/缺失视为全量,行为等同现状) */
+export interface RunScope {
+  mode: "full" | "incremental";
+  /** 增量模式下限定编码的目标文件(工程组件路径) */
+  files: string[];
+  reason?: string;
+}
+
 export interface HandoffPacket {
   schemaVersion: 1;
   objective: string;
@@ -152,6 +160,8 @@ export interface HandoffPacket {
   files: { path: string; size: number }[];
   feedback: string | null;
   messageCursor: number;
+  /** 本轮影响范围判定,随 context_json 持久化并在检查点恢复时一并还原 */
+  scope?: RunScope | null;
 }
 
 export function defaultRunBudgetPolicy(): RunBudgetPolicy {
@@ -190,6 +200,17 @@ export interface Checkpoint {
   files_snapshot: string;
   message_cursor: string;
   context_snapshot: string | null;
+  created_at: string;
+}
+
+/** 项目产物版本快照(对应 app_versions 表):用户可见的项目级版本历史与回退点 */
+export interface AppVersion {
+  id: string;
+  project_id: string;
+  run_id: string | null;
+  title: string;
+  summary: string | null;
+  files_snapshot: string;
   created_at: string;
 }
 

@@ -100,7 +100,16 @@ function responseFor(reqBody, system) {
       .map((message) => message.content)
       .join("\n");
     const target = userText.match(/本次目标文件:(src\/[\w./-]+\.(?:tsx|ts))/)?.[1];
-    if (!target) {
+    // patch 协议验证(仅当请求携带 diff 格式说明):Footer 返回真实 hunks 走成功路径,其余文件返回整文件走回退路径
+    if (userText.includes("最小 diff hunks")) {
+      if (target === "src/components/Footer.tsx") {
+        content = '--- FILE: src/components/Footer.tsx ---\n```diff\n@@ -1,1 +1,1 @@\n-export default function Footer() { return <p className="text-sm text-gray-400">由 Mock LLM 生成</p>; }\n+export default function Footer() { return <p className="text-sm text-gray-400">由 Mock LLM 生成(已修复)</p>; }\n```';
+      } else {
+        const file = componentFiles(brokenCode ? BROKEN_APP : GOOD_APP).find((item) => item.path === target);
+        if (!file) throw new Error(`Mock 未配置目标文件:${target}`);
+        content = `--- FILE: ${file.path} ---\n\`\`\`tsx\n${file.content}\n\`\`\``;
+      }
+    } else if (!target) {
       content = "按文件清单拆分实现,统一数据模型与组件接口,并使用项目级存储键。";
     } else {
       const file = componentFiles(brokenCode ? BROKEN_APP : GOOD_APP).find((item) => item.path === target);

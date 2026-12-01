@@ -1,6 +1,7 @@
 import type { AppFile, Checkpoint, MachineState, Run } from "@/lib/types";
-import { getDb, now } from "../../db";
+import { getDb } from "../../db";
 import {
+  insertAppFiles,
   latestMessageRowid,
   listAppFiles,
   listArtifacts,
@@ -48,11 +49,7 @@ export function restoreCheckpoint(
     for (const [id, version] of Object.entries(versions)) activate.run(run.project_id, id, version);
 
     db.prepare(`DELETE FROM app_files WHERE project_id = ?`).run(run.project_id);
-    const insert = db.prepare(
-      `INSERT INTO app_files (project_id, path, content, updated_at) VALUES (?, ?, ?, ?)`
-    );
-    const ts = now();
-    for (const file of snapshot) insert.run(run.project_id, file.path, file.content, ts);
+    insertAppFiles(run.project_id, snapshot);
 
     if (options.truncateAfter) {
       db.prepare(`DELETE FROM checkpoints WHERE run_id = ? AND seq > ?`).run(run.id, cp.seq);

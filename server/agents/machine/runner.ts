@@ -18,6 +18,7 @@ import {
   listMessages,
   listRuns,
   markInterruptedLlmCalls,
+  saveAppVersion,
   setProjectStatus,
   updateRun,
   updateRunStep,
@@ -28,11 +29,13 @@ import type {
   AgentRole,
   ArtifactType,
   GateId,
+  HandoffPacket,
   MachineState,
   Message,
   Run,
   RunBudgetPatch,
   RunBudgetPolicy,
+  RunScope,
   RunStepRecord,
   ServerEvent,
 } from "@/lib/types";
@@ -142,6 +145,16 @@ function buildSpecForRun(projectId: string): AppSpec {
 
 function buildCtx(run: Run): Omit<ExecutorContext, "stream"> {
   const project = getProject(run.project_id)!;
+  // 影响范围判定随 handoff 持久化在 run.context_json(checkpoint 恢复链路天然覆盖),解析失败一律视为未判定
+  let scope: RunScope | null = null;
+  if (run.context_json) {
+    try {
+      const packet = JSON.parse(run.context_json) as HandoffPacket;
+      scope = packet.scope && (packet.scope.mode === "full" || packet.scope.mode === "incremental") ? packet.scope : null;
+    } catch {
+      scope = null;
+    }
+  }
   return {
     project,
     run,
@@ -150,6 +163,7 @@ function buildCtx(run: Run): Omit<ExecutorContext, "stream"> {
     artifacts: listArtifacts(run.project_id),
     files: listAppFiles(run.project_id),
     history: buildHistoryText(listMessages(run.project_id)),
+    scope,
   };
 }
 
@@ -323,6 +337,14 @@ function successCommitInput(
               ? "🎯 总管评估:项目需求已满足,直接进入交付环节(已完成的 SOP 环节不再重复执行)。"
               : `🎯 总管评估:${labels.length ? `跳过「${labels.join("、")}」环节,` : ""}直接从「${SOP_LABEL[decided]}」继续,完成后进入后续环节。`,
         });
+        if (result.scope?.mode === "incremental" && decided === "coding") {
+          messages.push({
+            role: "system",
+            content: `🎯 总管影响范围判定:仅需修改 ${result.scope.files.length} 个文件(${result.scope.files.join("、")})${
+              result.scope.reason ? `,依据:${result.scope.reason}` : ""
+            },编码环节将只改动这些文件(最小 diff)。`,
+          });
+        }
       } else {
         next.state = "analyzing";
       }
@@ -380,6 +402,8 @@ function successCommitInput(
     ...stream.snapshot(),
     pendingIssues,
     checkpointState: EXEC_STATES.has(next.state) ? next.state : undefined,
+    // scope 仅 supervisor 填写,其余执行器为 undefined → repo 层按 null 写入 handoff
+    scope: result.scope ?? null,
     next,
   };
 }
@@ -464,6 +488,12 @@ function finalizeDone(run: Run) {
     run.id,
     `✅ **${spec.appName}** 已生成并通过质检。\n\n- 预览:右侧面板即时可交互(preview.html 零构建)\n- 代码:React + TSX 完整工程,目录树可浏览与编辑\n- 运行:「沙箱运行」在浏览器内启动真实 Vite dev server\n- 下载:面板右上角导出完整工程 ZIP\n- 独立访问:/apps/${project.slug}`
   );
+  // 交付版本入册:run 成功后快照产物,用户可在版本历史中查看/回退本轮结果(序号取运行轮次,与基线标题对齐)
+  saveAppVersion(run.project_id, {
+    title: `v${run.run_no} · 交付`,
+    summary: spec.appName,
+    runId: run.id,
+  });
   publish(run.project_id, { kind: "message", message });
   publish(run.project_id, { kind: "status", status: "ready", currentAgent: null });
   publishRunMetrics(run.id, true);
@@ -523,6 +553,14 @@ export async function startRun(
   const active = getActiveRun(projectId);
   if (active) return active;
   const latest = latestUserMessage(projectId) ?? addMessage(projectId, "user", project.prompt);
+  // 迭代基线入册:项目已有产物时,新一轮运行开始前保存基线快照,支持回退到本轮之前的状态
+  if (listAppFiles(projectId).length > 0) {
+    const nextRunNo = Math.max(0, ...listRuns(projectId).map((item) => item.run_no)) + 1;
+    saveAppVersion(projectId, {
+      title: `第 ${nextRunNo} 轮前基线`,
+      summary: latest.content.length > 80 ? `${latest.content.slice(0, 80)}…` : latest.content,
+    });
+  }
   const run = createRun(projectId, latest.id, null, opts);
   setProjectStatus(projectId, "building");
   publish(projectId, { kind: "status", status: "building", currentAgent: "supervisor" });

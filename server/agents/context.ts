@@ -7,6 +7,7 @@ import type {
   Message,
   Project,
   Run,
+  RunScope,
 } from "@/lib/types";
 import { estimateMessagesTokens, estimateTextTokens } from "../llm/client";
 import type { ChatMessage } from "../llm/client";
@@ -179,6 +180,7 @@ export function buildHandoffPacket(input: {
   nextState?: MachineState;
   pendingIssues?: string[];
   messageCursor: number;
+  scope?: RunScope | null;
 }): HandoffPacket {
   const active = input.artifacts.filter((artifact) => !artifact.superseded);
   return {
@@ -198,10 +200,16 @@ export function buildHandoffPacket(input: {
     files: input.files.map((file) => ({ path: file.path, size: file.content.length })),
     feedback: input.run.feedback,
     messageCursor: input.messageCursor,
+    scope: input.scope ?? null,
   };
 }
 
 export function formatHandoff(packet: HandoffPacket): string {
+  const scopeText = packet.scope
+    ? packet.scope.mode === "incremental"
+      ? `${packet.scope.files.join("、") || "无"}${packet.scope.reason ? `(${packet.scope.reason})` : ""}`
+      : "全量构建"
+    : "未判定";
   return [
     `目标:${packet.objective}`,
     `当前状态:${packet.currentState} → 下一动作:${packet.nextAction}`,
@@ -210,6 +218,7 @@ export function formatHandoff(packet: HandoffPacket): string {
     `未决问题:${packet.pendingIssues.join("；") || "无"}`,
     `Artifact 引用:${packet.artifactRefs.map((ref) => `${ref.type}#${ref.id}@v${ref.version}`).join("、") || "无"}`,
     `工程文件:${packet.files.map((file) => file.path).join("、") || "无"}`,
+    `影响范围:${scopeText}`,
     `反馈:${packet.feedback || "无"}`,
   ].join("\n");
 }

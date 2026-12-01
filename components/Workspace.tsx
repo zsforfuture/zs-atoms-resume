@@ -5,6 +5,7 @@ import Link from "next/link";
 import type {
   AgentRole,
   AppFile,
+  AppVersion,
   Artifact,
   Checkpoint,
   GateId,
@@ -24,6 +25,7 @@ import BuildProgress from "./BuildProgress";
 import PreviewPane from "./PreviewPane";
 import ModelPicker from "./ModelPicker";
 import RunReport from "./RunReport";
+import VersionHistory from "./VersionHistory";
 import { SandboxProvider } from "./ide/SandboxProvider";
 
 const GATE_LABELS: Record<GateId, string> = {
@@ -61,6 +63,7 @@ export default function Workspace({
   initialSteps,
   initialLlmCalls,
   initialCheckpoint,
+  initialVersions,
 }: {
   initialProject: Project;
   initialMessages: Message[];
@@ -72,6 +75,7 @@ export default function Workspace({
   initialSteps: RunStepRecord[];
   initialLlmCalls: LlmCallRecord[];
   initialCheckpoint: Checkpoint | null;
+  initialVersions: AppVersion[];
 }) {
   const [project, setProject] = useState(initialProject);
   const [status, setStatus] = useState<ProjectStatus>(initialProject.status);
@@ -645,6 +649,14 @@ export default function Workspace({
               {latestNotice.text}
             </div>
           )}
+          <div className="flex-none">
+            <VersionHistory
+              projectId={project.id}
+              versions={initialVersions}
+              building={status === "building"}
+              onRestored={setFiles}
+            />
+          </div>
           <div ref={scrollRef} className="thin-scroll flex-1 space-y-3 overflow-y-auto pr-1">
             {/* 团队动态与指标共用 L2 抽屉,主时间线只保留用户指令和产物 */}
             <div className="overflow-hidden rounded-2xl border border-ink-300/40 bg-white shadow-sm">

@@ -1,6 +1,7 @@
 import { getDb, now, uid } from "./db";
 import type {
   AppFile,
+  AppVersion,
   Artifact,
   ArtifactType,
   AutoTask,
@@ -18,6 +19,7 @@ import type {
   RunBudgetPolicy,
   AgentRole,
   MachineState,
+  RunScope,
   TokenUsage,
   UsageSource,
   TaskGroup,
@@ -406,6 +408,8 @@ export interface CommitStepSuccessInput {
   artifact?: { type: ArtifactType; title: string; content: string };
   /** 工程师返回完整文件集;提交时替换,确保删除操作也可恢复 */
   files?: { path: string; content: string }[];
+  /** 总管(planning)判定的影响范围,随 handoff 落 run.context_json */
+  scope?: RunScope | null;
   messages: { role: Message["role"]; content: string; agentRole?: string | null }[];
   thinking: string;
   thinkingTruncated: boolean;
@@ -523,6 +527,7 @@ export function commitStepSuccess(input: CommitStepSuccessInput): CommittedStep 
       nextState: input.next.state,
       pendingIssues: input.pendingIssues,
       messageCursor,
+      scope: input.scope ?? null,
     });
     const contextJson = JSON.stringify(handoff);
     updateRun(current.id, { context_json: contextJson });
@@ -735,6 +740,14 @@ export function listAppFiles(projectId: string): AppFile[] {
     .all(projectId) as unknown as AppFile[];
 }
 
+/** 事务内整表写入 app_files(供检查点恢复与版本回退共用;调用方需自行持有事务) */
+export function insertAppFiles(projectId: string, files: { path: string; content: string }[]): void {
+  const db = getDb();
+  const ts = now();
+  const insert = db.prepare(`INSERT INTO app_files (project_id, path, content, updated_at) VALUES (?, ?, ?, ?)`);
+  for (const file of files) insert.run(projectId, file.path, file.content, ts);
+}
+
 /** 保存/更新单个文件(在线 IDE 编辑),复用 app_files 主键 upsert 模式 */
 export function upsertAppFile(projectId: string, path: string, content: string): AppFile[] {
   const db = getDb();
@@ -761,6 +774,82 @@ export function getAppFileBySlug(slug: string, filePath = "index.html"): AppFile
       `SELECT f.* FROM app_files f JOIN projects p ON p.id = f.project_id WHERE p.slug = ? AND f.path = ?`
     )
     .get(slug, filePath) as AppFile | undefined;
+}
+
+// ---------- 项目版本:app_versions ----------
+
+/** 每个项目保留的最近版本数;快照仅在 run 起止与手动保存时写入,裁剪防膨胀 */
+const MAX_APP_VERSIONS = 20;
+
+/**
+ * 保存项目产物版本快照(app_files 全集 JSON,与 checkpoints 的 files_snapshot 同构)。
+ * 插入后按项目裁剪只保留最近 MAX_APP_VERSIONS 条;不足保留数时子查询取最小 rowid,删除 0 行。
+ */
+export function saveAppVersion(
+  projectId: string,
+  opts: { title: string; summary?: string | null; runId?: string | null }
+): AppVersion {
+  const db = getDb();
+  const id = uid();
+  const ts = now();
+  const snapshot = JSON.stringify(listAppFiles(projectId));
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `INSERT INTO app_versions (id, project_id, run_id, title, summary, files_snapshot, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, projectId, opts.runId ?? null, opts.title, opts.summary ?? null, snapshot, ts);
+    db.prepare(
+      `DELETE FROM app_versions WHERE project_id = ? AND rowid < (
+        SELECT MIN(rowid) FROM (
+          SELECT rowid FROM app_versions WHERE project_id = ? ORDER BY rowid DESC LIMIT ?
+        )
+      )`
+    ).run(projectId, projectId, MAX_APP_VERSIONS);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return getAppVersion(id)!;
+}
+
+export function listAppVersions(projectId: string): AppVersion[] {
+  return getDb()
+    .prepare(`SELECT * FROM app_versions WHERE project_id = ? ORDER BY rowid DESC`)
+    .all(projectId) as unknown as AppVersion[];
+}
+
+export function getAppVersion(id: string): AppVersion | undefined {
+  return getDb().prepare(`SELECT * FROM app_versions WHERE id = ?`).get(id) as AppVersion | undefined;
+}
+
+/**
+ * 回退项目产物到指定版本快照:
+ * - 存在 active run 或项目正在构建时拒绝(run 持有 app_files 所有权,防竞态);
+ * - 单事务内整表替换 app_files,随后同步磁盘镜像(镜像失败不阻断 DB 主存储)。
+ */
+export function restoreAppVersion(projectId: string, versionId: string): AppFile[] {
+  const version = getAppVersion(versionId);
+  if (!version || version.project_id !== projectId) throw new Error("版本不存在或不属于该项目");
+  if (getActiveRun(projectId)) throw new Error("AI 团队正在运行中,请等待本轮完成后再回退版本");
+  const project = getProject(projectId);
+  if (!project) throw new Error("项目不存在");
+  if (project.status === "building") throw new Error("项目正在构建中,无法执行版本回退");
+
+  const snapshot = JSON.parse(version.files_snapshot) as { path: string; content: string }[];
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(`DELETE FROM app_files WHERE project_id = ?`).run(projectId);
+    insertAppFiles(projectId, snapshot);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  syncWorkspace(project.slug, snapshot);
+  return listAppFiles(projectId);
 }
 
 // ---------- 历史分组:task_groups ----------
@@ -808,6 +897,7 @@ export function deleteProject(projectId: string) {
   db.prepare(`DELETE FROM llm_calls WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)`).run(projectId);
   db.prepare(`DELETE FROM run_steps WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)`).run(projectId);
   db.prepare(`DELETE FROM checkpoints WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)`).run(projectId);
+  db.prepare(`DELETE FROM app_versions WHERE project_id = ?`).run(projectId);
   db.prepare(`DELETE FROM runs WHERE project_id = ?`).run(projectId);
   db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(projectId);
   db.prepare(`DELETE FROM artifacts WHERE project_id = ?`).run(projectId);

@@ -1,4 +1,14 @@
-import type { AgentRole, AppFile, Artifact, ArtifactType, MachineState, Project, Run, StepPhase } from "@/lib/types";
+import type {
+  AgentRole,
+  AppFile,
+  Artifact,
+  ArtifactType,
+  MachineState,
+  Project,
+  Run,
+  RunScope,
+  StepPhase,
+} from "@/lib/types";
 import type { AppSpec } from "../engine";
 
 /**
@@ -20,6 +30,8 @@ export interface StepResult {
    * 允许跳过已完成/未变更的 SOP 环节(如历史产物齐全时直接从 coding 继续)。
    */
   nextState?: MachineState;
+  /** 总管(planning)专用:LLM 判定的影响范围(增量诉求只改指定文件);缺省视为全量 */
+  scope?: RunScope | null;
 }
 
 /** 现场流只负责 SSE delta、思考快照与上下文元数据,不直接写业务产物 */
@@ -50,6 +62,8 @@ export interface ExecutorContext {
   files: AppFile[];
   /** 原始需求以来的对话历史(用户 / 系统 / Agent 总结,预算内截断) */
   history: string;
+  /** 本轮影响范围判定(来自总管 planning 决策,随 handoff 持久化并随检查点恢复) */
+  scope?: RunScope | null;
   /** 现场流通道(每步由 runner 注入;执行器先 start 再喂 text/thinking) */
   stream: StepStream;
 }
