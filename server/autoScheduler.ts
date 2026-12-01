@@ -2,29 +2,26 @@ import {
   addMessage,
   createAutoTaskLog,
   createProject,
+  getActiveRun,
   getAutoTask,
   getProject,
   listAppFiles,
   listArtifacts,
   listAutoTaskLogs,
   listAutoTasks,
+  listRuns,
+  setProjectStatus,
   updateAutoTask,
   updateAutoTaskLog,
 } from "./repo";
 import { getActiveLlm } from "./llm/client";
 import { runPipeline } from "./agents/pipeline";
-import { autoConfirmProjects } from "./agents/machine/runner";
+import { terminateRun } from "./agents/machine/runControl";
 import { now } from "./db";
+import { defaultRunBudgetPolicy } from "@/lib/types";
 
-/**
- * 自动任务调度器:定时巡检到期任务,用提示词驱动 AI 团队跑完整 SOP 流水线。
- * - 确认门自动通过(登记 autoConfirmProjects)
- * - 执行日志实时落库,运行中的日志在下一次巡检时定稿
- * - 单进程内存定时器,经 globalThis 防重(ch dev 热重载/instrumentation 与 API 双入口)
- */
-
+/** 单进程自动任务调度;run 的持久化预算是唯一超时权威 */
 const TICK_MS = 30_000;
-/** 单次执行超时保护 */
 const RUN_TIMEOUT_MS = 15 * 60_000;
 
 export function ensureAutoScheduler(): void {
@@ -36,13 +33,10 @@ export function ensureAutoScheduler(): void {
   void tick().catch((err) => console.error("auto scheduler initial tick error", err));
 }
 
-/** 巡检:先定稿运行中的日志,再触发到期任务 */
 async function tick(): Promise<void> {
   await finalizeRunningLogs();
-  const due = listAutoTasks().filter((t) => t.enabled === 1 && isDue(t.last_run_at, t.frequency_min));
-  for (const task of due) {
-    await runAutoTask(task.id);
-  }
+  const due = listAutoTasks().filter((task) => task.enabled === 1 && isDue(task.last_run_at, task.frequency_min));
+  for (const task of due) await runAutoTask(task.id);
 }
 
 function isDue(lastRunAt: string | null, frequencyMin: number): boolean {
@@ -50,20 +44,30 @@ function isDue(lastRunAt: string | null, frequencyMin: number): boolean {
   return Date.now() - Date.parse(lastRunAt) >= frequencyMin * 60_000;
 }
 
-/** 执行一次自动任务(立即执行 / 定时调度共用) */
+function runSummary(projectId: string): string {
+  const run = listRuns(projectId)[0];
+  if (!run) return "无运行指标";
+  const tokens = run.total_tokens == null ? "未知" : `${run.total_tokens}${run.usage_source === "provider" ? "" : "≈"}`;
+  return `第 ${run.run_no} 轮 · 步骤 ${run.step_count ?? "未知"} · Token ${tokens} · LLM ${run.llm_call_count ?? "未知"} · 工具 ${run.tool_call_count ?? "未知"}`;
+}
+
 export async function runAutoTask(taskId: string): Promise<{ ok: boolean; logId?: string; error?: string }> {
   const task = getAutoTask(taskId);
   if (!task) return { ok: false, error: "自动任务不存在" };
+  const existing = listAutoTaskLogs(50).find((log) => log.task_id === taskId && log.status === "running");
+  if (existing) return { ok: false, logId: existing.id, error: "该自动任务已有运行中的执行记录" };
+
   const log = createAutoTaskLog(task.id, task.prompt);
   try {
     const engine = getActiveLlm() ? "llm" : "builtin";
     const project = createProject(task.prompt, engine);
     addMessage(project.id, "user", task.prompt);
-    autoConfirmProjects.add(project.id); // 确认门自动通过
     updateAutoTaskLog(log.id, { project_id: project.id });
     updateAutoTask(task.id, { last_run_at: now() });
-    await runPipeline(project.id, task.prompt);
-    // 状态机异步推进,日志由下次巡检定稿
+    await runPipeline(project.id, task.prompt, {
+      autoConfirm: true,
+      policy: { ...defaultRunBudgetPolicy(), maxRuntimeMs: RUN_TIMEOUT_MS },
+    });
     return { ok: true, logId: log.id };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
@@ -72,9 +76,8 @@ export async function runAutoTask(taskId: string): Promise<{ ok: boolean; logId?
   }
 }
 
-/** 巡检运行中的日志:项目状态落定后写入结果/错误 */
-async function finalizeRunningLogs(): Promise<void> {
-  const running = listAutoTaskLogs(50).filter((l) => l.status === "running");
+export async function finalizeRunningLogs(): Promise<void> {
+  const running = listAutoTaskLogs(50).filter((log) => log.status === "running");
   for (const log of running) {
     if (!log.project_id) continue;
     const project = getProject(log.project_id);
@@ -84,7 +87,15 @@ async function finalizeRunningLogs(): Promise<void> {
     }
     if (project.status === "building") {
       if (Date.now() - Date.parse(log.started_at) > RUN_TIMEOUT_MS) {
-        updateAutoTaskLog(log.id, { status: "error", error: "执行超时(15 分钟),已放弃等待", finished_at: now() });
+        const active = getActiveRun(project.id);
+        const detail = "自动任务执行时间已达 15 分钟上限";
+        if (active) terminateRun(active.id, "run_timeout", detail);
+        else setProjectStatus(project.id, "error");
+        updateAutoTaskLog(log.id, {
+          status: "error",
+          error: `${detail};${runSummary(project.id)}`,
+          finished_at: now(),
+        });
       }
       continue;
     }
@@ -93,11 +104,16 @@ async function finalizeRunningLogs(): Promise<void> {
       const artifacts = listArtifacts(log.project_id);
       updateAutoTaskLog(log.id, {
         status: "success",
-        result: `已交付「${project.name}」:${files.length} 个文件、${artifacts.length} 份产物`,
+        result: `已交付「${project.name}」:${files.length} 个文件、${artifacts.length} 份产物;${runSummary(project.id)}`,
         finished_at: now(),
       });
     } else {
-      updateAutoTaskLog(log.id, { status: "error", error: `构建失败(项目状态 ${project.status})`, finished_at: now() });
+      const run = listRuns(project.id)[0];
+      updateAutoTaskLog(log.id, {
+        status: "error",
+        error: `${run?.termination_detail ?? `构建失败(项目状态 ${project.status})`};${runSummary(project.id)}`,
+        finished_at: now(),
+      });
     }
   }
 }

@@ -6,13 +6,16 @@ import type {
   AgentRole,
   AppFile,
   Artifact,
+  Checkpoint,
   GateId,
   LiveStep,
+  LlmCallRecord,
   MachineState,
   Message,
   Project,
   ProjectStatus,
   Run,
+  RunStepRecord,
   ServerEvent,
 } from "@/lib/types";
 import { AGENTS } from "@/lib/types";
@@ -20,6 +23,7 @@ import ArtifactCard from "./ArtifactCard";
 import BuildProgress from "./BuildProgress";
 import PreviewPane from "./PreviewPane";
 import ModelPicker from "./ModelPicker";
+import RunReport from "./RunReport";
 import { SandboxProvider } from "./ide/SandboxProvider";
 
 const GATE_LABELS: Record<GateId, string> = {
@@ -42,7 +46,7 @@ const STATE_ROLE: Partial<Record<MachineState, AgentRole>> = {
 
 interface Notice {
   id: string;
-  kind: "retry" | "rollback" | "resumed";
+  kind: "retry" | "rollback" | "resumed" | "compaction";
   text: string;
 }
 
@@ -52,19 +56,31 @@ export default function Workspace({
   initialArtifacts,
   initialFiles,
   initialActiveRun,
+  initialRun,
+  initialRuns,
+  initialSteps,
+  initialLlmCalls,
+  initialCheckpoint,
 }: {
   initialProject: Project;
   initialMessages: Message[];
   initialArtifacts: Artifact[];
   initialFiles: AppFile[];
   initialActiveRun: Run | null;
+  initialRun: Run | null;
+  initialRuns: Run[];
+  initialSteps: RunStepRecord[];
+  initialLlmCalls: LlmCallRecord[];
+  initialCheckpoint: Checkpoint | null;
 }) {
   const [project, setProject] = useState(initialProject);
   const [status, setStatus] = useState<ProjectStatus>(initialProject.status);
   const [messages, setMessages] = useState<Message[]>(initialMessages);
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts);
   const [files, setFiles] = useState<AppFile[]>(initialFiles);
-  const [currentAgent, setCurrentAgent] = useState<AgentRole | null>(null);
+  const [currentAgent, setCurrentAgent] = useState<AgentRole | null>(
+    initialActiveRun ? STATE_ROLE[initialActiveRun.state] ?? null : null
+  );
   const [streamingId, setStreamingId] = useState<string | null>(null);
   const [machineState, setMachineState] = useState<MachineState | null>(initialActiveRun?.state ?? null);
   const [gate, setGate] = useState<{ phase: GateId } | null>(
@@ -77,18 +93,37 @@ export default function Workspace({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
+  const gateRef = useRef<HTMLDivElement>(null);
 
   /** 现场流:当前正在生成的步骤(step_* 事件驱动,成功后被真实 Artifact 替代) */
   const [liveStep, setLiveStep] = useState<LiveStep | null>(null);
+  const [stepStartedAt, setStepStartedAt] = useState<number | null>(() => {
+    const running = initialSteps.find((step) => step.status === "running");
+    return running ? Date.parse(running.started_at) : null;
+  });
   const liveRef = useRef<LiveStep | null>(null);
   const rafRef = useRef<number | null>(null);
-  /** 思考过程挂到最终 artifact id 上(会话级,刷新即失) */
-  const [thinkingByArtifact, setThinkingByArtifact] = useState<Record<string, string>>({});
+  /** 思考来自 run_steps;SSE 只补充本步最新快照 */
+  const [thinkingByArtifact, setThinkingByArtifact] = useState<Record<string, { text: string; truncated: boolean }>>(() =>
+    Object.fromEntries(
+      initialSteps.filter((step) => step.artifact_id && step.thinking).map((step) => [
+        step.artifact_id!,
+        { text: step.thinking!, truncated: Boolean(step.thinking_truncated) },
+      ])
+    )
+  );
+  const [activeRun, setActiveRun] = useState<Run | null>(initialActiveRun);
+  const [runs, setRuns] = useState<Run[]>(initialRuns);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRun?.id ?? null);
+  const [steps, setSteps] = useState<RunStepRecord[]>(initialSteps);
+  const [llmCalls, setLlmCalls] = useState<LlmCallRecord[]>(initialLlmCalls);
+  const [checkpoint, setCheckpoint] = useState<Checkpoint | null>(initialCheckpoint);
   /** 上一执行态:awaiting_confirm 时用于阶段圆点定位 */
   const [lastExecState, setLastExecState] = useState<MachineState | null>(null);
-  const [runStartedAt, setRunStartedAt] = useState<string | null>(initialActiveRun?.created_at ?? null);
+  const [runStartedAt, setRunStartedAt] = useState<string | null>(initialRun?.created_at ?? null);
   /** 团队动态抽屉(默认收起,新条目亮角标) */
   const [activityOpen, setActivityOpen] = useState(false);
+  const [activityTab, setActivityTab] = useState<"activity" | "metrics">("activity");
   const [activityUnread, setActivityUnread] = useState(0);
   const activityCountRef = useRef(0);
 
@@ -96,6 +131,72 @@ export default function Workspace({
   const [rejectOpen, setRejectOpen] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [deciding, setDeciding] = useState(false);
+  const selectedRun = runs.find((run) => run.id === selectedRunId) ?? null;
+  const progressRun = activeRun ?? selectedRun;
+  const selectedRunIdRef = useRef(selectedRunId);
+
+  const mergeThinking = useCallback((records: RunStepRecord[]) => {
+    setThinkingByArtifact((prev) => {
+      const next = { ...prev };
+      for (const step of records) {
+        if (step.artifact_id && step.thinking) {
+          next[step.artifact_id] = { text: step.thinking, truncated: Boolean(step.thinking_truncated) };
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const refreshRunDetails = useCallback(async (runId: string) => {
+    const res = await fetch(`/api/projects/${project.id}/runs?runId=${runId}`, { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) return;
+    setSteps(data.steps ?? []);
+    setLlmCalls(data.llmCalls ?? []);
+    setCheckpoint(data.checkpoint ?? null);
+    setActiveRun(data.activeRun ?? null);
+    if (data.run) {
+      setRuns((prev) => prev.some((run) => run.id === data.run.id)
+        ? prev.map((run) => run.id === data.run.id ? data.run : run)
+        : [data.run, ...prev]);
+    }
+    mergeThinking(data.steps ?? []);
+  }, [project.id, mergeThinking]);
+
+  const refreshRuns = useCallback(async (preferredRunId?: string) => {
+    const res = await fetch(`/api/projects/${project.id}/runs`, { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) return;
+    const nextRuns = (data.runs ?? []) as Run[];
+    const nextActive = (data.activeRun ?? null) as Run | null;
+    setRuns(nextRuns);
+    setActiveRun(nextActive);
+    const runId = preferredRunId ?? nextActive?.id ?? nextRuns[0]?.id;
+    if (runId) {
+      selectedRunIdRef.current = runId;
+      setSelectedRunId(runId);
+      await refreshRunDetails(runId);
+    }
+  }, [project.id, refreshRunDetails]);
+
+  const refreshWorkspace = useCallback(async () => {
+    const res = await fetch(`/api/projects/${project.id}`, { cache: "no-store" });
+    const data = await res.json();
+    if (res.ok) {
+      setProject(data.project);
+      setStatus(data.project.status);
+      setMessages(data.messages ?? []);
+      setArtifacts(data.artifacts ?? []);
+      setFiles(data.files ?? []);
+    }
+    await refreshRuns(selectedRunIdRef.current ?? undefined);
+  }, [project.id, refreshRuns]);
+
+  function selectRun(runId: string) {
+    selectedRunIdRef.current = runId;
+    setSelectedRunId(runId);
+    void refreshRunDetails(runId);
+  }
 
   function pushNotice(kind: Notice["kind"], text: string) {
     const id = Math.random().toString(36).slice(2);
@@ -124,10 +225,16 @@ export default function Workspace({
     const es = new EventSource(`/api/projects/${project.id}/events`);
     es.onmessage = (e) => {
       const event = JSON.parse(e.data) as ServerEvent;
+      const rememberRun = (run: Run) => {
+        setRuns((prev) => prev.some((item) => item.id === run.id)
+          ? prev.map((item) => item.id === run.id ? run : item)
+          : [run, ...prev]);
+      };
       switch (event.kind) {
         case "status":
           setStatus(event.status);
           setCurrentAgent(event.currentAgent ?? null);
+          if (event.currentAgent) setStepStartedAt(Date.now());
           break;
         case "message":
           setMessages((prev) => (prev.some((m) => m.id === event.message.id) ? prev : [...prev, event.message]));
@@ -160,10 +267,35 @@ export default function Workspace({
           setError(event.message);
           break;
         case "run_start":
+          rememberRun(event.run);
+          setActiveRun(event.run);
+          selectedRunIdRef.current = event.run.id;
+          setSelectedRunId(event.run.id);
+          setSteps([]);
+          setLlmCalls([]);
+          setCheckpoint(null);
           setMachineState(event.run.state);
           setRunStartedAt(event.run.created_at);
+          setStatus("building");
+          setGate(null);
+          setError("");
           liveRef.current = null;
           setLiveStep(null);
+          break;
+        case "run_metrics":
+          rememberRun(event.run);
+          setActiveRun((current) => event.run.status === "active" || current?.id === event.run.id
+            ? event.run.status === "active" ? event.run : null
+            : current);
+          break;
+        case "run_end":
+          rememberRun(event.run);
+          setActiveRun((current) => current?.id === event.run.id ? null : current);
+          setMachineState(event.run.state);
+          setCurrentAgent(null);
+          setGate(null);
+          setStatus(event.run.status === "done" ? "ready" : "error");
+          if (selectedRunIdRef.current === event.run.id) void refreshRunDetails(event.run.id);
           break;
         case "state":
           setMachineState(event.state);
@@ -176,6 +308,7 @@ export default function Workspace({
           setRejectOpen(false);
           break;
         case "step_start": {
+          const now = Date.now();
           const step: LiveStep = {
             id: event.id,
             role: event.role,
@@ -183,16 +316,23 @@ export default function Workspace({
             title: event.title,
             content: "",
             thinking: "",
+            phase: "waiting",
+            startedAt: now,
+            lastActivityAt: now,
           };
           liveRef.current = step;
           setLiveStep(step);
+          setStepStartedAt(now);
           break;
         }
         case "step_delta": {
           const cur = liveRef.current;
+          const now = Date.now();
           if (cur && cur.id === event.id) {
             if (event.channel === "text") cur.content += event.delta;
             else cur.thinking += event.delta;
+            cur.phase = event.channel === "text" ? "generating" : "thinking";
+            cur.lastActivityAt = now;
           } else {
             // 晚连接/刷新:错过 step_start,按流 id 反推角色建占位现场卡
             const role = STATE_ROLE[(event.id.split(":")[1] ?? "") as MachineState] ?? "supervisor";
@@ -203,6 +343,9 @@ export default function Workspace({
               title: "生成中…",
               content: event.channel === "text" ? event.delta : "",
               thinking: event.channel === "thinking" ? event.delta : "",
+              phase: event.channel === "text" ? "generating" : "thinking",
+              startedAt: now,
+              lastActivityAt: now,
             };
             liveRef.current = step;
             setLiveStep(step);
@@ -211,11 +354,55 @@ export default function Workspace({
           scheduleLiveFlush();
           break;
         }
+        case "step_phase": {
+          const now = Date.now();
+          const cur = liveRef.current;
+          if (cur && cur.id === event.id) {
+            cur.phase = event.phase;
+            cur.lastActivityAt = now;
+          } else {
+            const role = STATE_ROLE[(event.id.split(":")[1] ?? "") as MachineState] ?? "supervisor";
+            liveRef.current = {
+              id: event.id,
+              role,
+              type: "plan",
+              title: event.phase === "validating" ? "正在校验产物…" : "正在准备任务…",
+              content: "",
+              thinking: "",
+              phase: event.phase,
+              startedAt: now,
+              lastActivityAt: now,
+            };
+          }
+          setStepStartedAt(liveRef.current?.startedAt ?? now);
+          scheduleLiveFlush();
+          break;
+        }
         case "step_end": {
+          const liveThinking = liveRef.current?.id === event.id ? liveRef.current.thinking : "";
+          if (event.step) {
+            if (selectedRunIdRef.current === event.step.run_id) {
+              setSteps((prev) => prev.some((step) => step.step_key === event.step!.step_key)
+                ? prev.map((step) => step.step_key === event.step!.step_key ? event.step! : step)
+                : [...prev, event.step!]);
+            }
+          }
           if (event.ok && event.artifact) {
-            const thinking = liveRef.current?.thinking ?? "";
-            setArtifacts((prev) => (prev.some((a) => a.id === event.artifact!.id) ? prev : [...prev, event.artifact!]));
-            if (thinking) setThinkingByArtifact((prev) => ({ ...prev, [event.artifact!.id]: thinking }));
+            const artifact = event.artifact;
+            const thinking = event.step?.thinking || liveThinking;
+            setArtifacts((prev) => prev.some((item) => item.id === artifact.id)
+              ? prev.map((item) => item.id === artifact.id ? artifact : item)
+              : [...prev, artifact]);
+            if (thinking) {
+              setThinkingByArtifact((prev) => ({
+                ...prev,
+                [artifact.id]: { text: thinking, truncated: Boolean(event.step?.thinking_truncated) },
+              }));
+            }
+            setStreamingId((current) => current === artifact.id ? null : current);
+          }
+          if (event.step && selectedRunIdRef.current === event.step.run_id) {
+            void refreshRunDetails(event.step.run_id);
           }
           // 成败皆收卡:失败现场卡淡出(自纠原因由 retry 事件进入动态抽屉)
           liveRef.current = null;
@@ -224,10 +411,30 @@ export default function Workspace({
             rafRef.current = null;
           }
           setLiveStep(null);
+          setStepStartedAt(null);
           break;
         }
         case "retry":
+          setCurrentAgent(event.role);
+          setStepStartedAt(Date.now());
           pushNotice("retry", `⚠️ ${AGENTS[event.role].title} 第 ${event.attempt} 次自纠重试:${event.reason}`);
+          break;
+        case "call_retry": {
+          const cur = liveRef.current;
+          const now = Date.now();
+          if (cur?.id.startsWith(`${event.runId}:`)) {
+            cur.phase = "retrying";
+            cur.lastActivityAt = now;
+            scheduleLiveFlush();
+          }
+          pushNotice("retry", `模型临时故障,${Math.max(1, Math.round(event.delayMs / 100) / 10)} 秒后自动补试(${event.attempt}/${event.maxRetries}):${event.reason}`);
+          break;
+        }
+        case "context_compacted":
+          pushNotice(
+            "compaction",
+            `🗜️ 上下文已达到 ${Math.round(event.threshold * 100)}%,已自动压缩:${event.beforeTokens} → ${event.afterTokens} tokens(估算),结构化交接与最新指令已保留。`
+          );
           break;
         case "rollback":
           pushNotice(
@@ -238,11 +445,27 @@ export default function Workspace({
           break;
         case "resumed":
           pushNotice("resumed", `♻️ ${event.reason ?? "检测到中断任务,已从检查点恢复"}`);
+          if (event.run) {
+            rememberRun(event.run);
+            setActiveRun(event.run);
+            selectedRunIdRef.current = event.run.id;
+            setSelectedRunId(event.run.id);
+            setMachineState(event.run.state);
+            setRunStartedAt(event.run.created_at);
+            setStatus("building");
+            setError("");
+            void refreshRunDetails(event.run.id);
+          }
           break;
       }
     };
+    let opened = false;
+    es.onopen = () => {
+      if (opened) void refreshWorkspace();
+      opened = true;
+    };
     return () => es.close();
-  }, [project.id]);
+  }, [project.id, refreshRunDetails, refreshWorkspace]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
@@ -279,6 +502,11 @@ export default function Workspace({
   }, [activityItems.length, activityOpen]);
 
   const waitingGate = status === "building" && gate !== null;
+  const latestNotice = notices.at(-1) ?? null;
+
+  useEffect(() => {
+    if (waitingGate) gateRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [waitingGate, gate?.phase]);
 
   async function decide(decision: "approve" | "reject") {
     if (!gate || deciding) return;
@@ -302,9 +530,26 @@ export default function Workspace({
     }
   }
 
+  async function stopCurrentRun() {
+    if (!activeRun) return;
+    setError("");
+    try {
+      const res = await fetch(`/api/projects/${project.id}/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "stop", runId: activeRun.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "停止失败");
+      await refreshWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "停止失败");
+    }
+  }
+
   async function send() {
     const content = input.trim();
-    if (!content || sending || status === "building") return;
+    if (!content || sending || (status === "building" && !waitingGate)) return;
     setSending(true);
     setError("");
     try {
@@ -356,7 +601,10 @@ export default function Workspace({
               : "构建失败"}
           {waitingGate && gate && <span className="ml-1 opacity-80">· {GATE_LABELS[gate.phase]}</span>}
         </span>
-        <span className="ml-auto hidden rounded-full bg-ink-100 px-2.5 py-0.5 font-mono text-xs text-ink-500 sm:inline">
+        <span
+          className="ml-auto hidden rounded-full bg-ink-100 px-2.5 py-0.5 font-mono text-xs text-ink-500 sm:inline"
+          title={`独立项目空间:data/workspaces/${project.slug}(代码/预览/本地数据均与其它项目隔离)`}
+        >
           /apps/{project.slug}
         </span>
         <ModelPicker compact />
@@ -365,12 +613,15 @@ export default function Workspace({
       <div className="grid flex-1 grid-cols-1 gap-4 overflow-hidden p-4 lg:grid-cols-2">
         {/* 左栏:构建进程条 + 协作时间线 + 确认门 + 指令输入 */}
         <section className="flex min-h-0 flex-col gap-3">
-          {status === "building" && (
+          {(status === "building" || progressRun) && (
             <BuildProgress
               machineState={machineState}
               prevState={lastExecState}
               currentAgent={currentAgent}
               startedAt={runStartedAt}
+              run={progressRun}
+              liveStep={liveStep}
+              stepStartedAt={stepStartedAt}
               activityOpen={activityOpen}
               activityUnread={activityUnread}
               onToggleActivity={() =>
@@ -379,26 +630,61 @@ export default function Workspace({
                   return !v;
                 })
               }
+              onStop={activeRun ? stopCurrentRun : undefined}
             />
           )}
+          {latestNotice && status === "building" && (
+            <div
+              role="status"
+              className={`flex-none rounded-xl border px-3 py-2 text-xs leading-relaxed ${
+                latestNotice.kind === "compaction"
+                  ? "border-sky-200 bg-sky-50 text-sky-700"
+                  : "border-amber-200 bg-amber-50 text-amber-800"
+              }`}
+            >
+              {latestNotice.text}
+            </div>
+          )}
           <div ref={scrollRef} className="thin-scroll flex-1 space-y-3 overflow-y-auto pr-1">
-            {/* 团队动态抽屉(L2):角色/系统消息 + 现场事件,默认收起 */}
+            {/* 团队动态与指标共用 L2 抽屉,主时间线只保留用户指令和产物 */}
             <div className="overflow-hidden rounded-2xl border border-ink-300/40 bg-white shadow-sm">
-              <button
-                onClick={() =>
-                  setActivityOpen((v) => {
-                    if (!v) setActivityUnread(0);
-                    return !v;
-                  })
-                }
-                className="flex w-full items-center gap-1.5 px-4 py-2 text-xs font-medium text-ink-500 transition hover:bg-ink-50"
-              >
-                <span className="text-[9px]">{activityOpen ? "▼" : "▶"}</span>
-                团队动态
-                <span className="text-ink-300">({activityItems.length})</span>
-                {!activityOpen && activityUnread > 0 && <i className="ml-auto h-1.5 w-1.5 rounded-full bg-red-500" />}
-              </button>
-              {activityOpen && (
+              <div className="flex items-stretch">
+                <button
+                  onClick={() =>
+                    setActivityOpen((v) => {
+                      if (!v) setActivityUnread(0);
+                      return !v;
+                    })
+                  }
+                  aria-expanded={activityOpen}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 px-4 py-2 text-xs font-medium text-ink-500 transition hover:bg-ink-50"
+                >
+                  <span className="text-[9px]">{activityOpen ? "▼" : "▶"}</span>
+                  团队动态
+                  <span className="text-ink-300">({activityItems.length})</span>
+                  {!activityOpen && activityUnread > 0 && <i className="ml-auto h-1.5 w-1.5 rounded-full bg-red-500" />}
+                </button>
+                <div role="tablist" aria-label="运行详情视图" className="flex flex-none items-center gap-1 border-l border-ink-100 px-2">
+                  {(["activity", "metrics"] as const).map((tab) => (
+                    <button
+                      key={tab}
+                      role="tab"
+                      aria-selected={activityOpen && activityTab === tab}
+                      onClick={() => {
+                        setActivityTab(tab);
+                        setActivityOpen(true);
+                        if (tab === "activity") setActivityUnread(0);
+                      }}
+                      className={`rounded-md px-2 py-1 text-[11px] transition ${
+                        activityOpen && activityTab === tab ? "bg-ink-100 font-semibold text-ink-700" : "text-ink-400 hover:text-ink-600"
+                      }`}
+                    >
+                      {tab === "activity" ? "动态" : "指标"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {activityOpen && activityTab === "activity" && (
                 <div className="thin-scroll max-h-48 overflow-y-auto border-t border-ink-100 px-3 py-2">
                   {activityItems.length === 0 && <p className="py-1 text-xs text-ink-300">暂无动态</p>}
                   {activityItems.map((item) =>
@@ -428,6 +714,20 @@ export default function Workspace({
                   )}
                 </div>
               )}
+              {activityOpen && activityTab === "metrics" && (
+                <div className="thin-scroll max-h-96 overflow-y-auto border-t border-ink-100 px-3 py-3">
+                  <RunReport
+                    projectId={project.id}
+                    run={selectedRun}
+                    runs={runs}
+                    steps={steps}
+                    llmCalls={llmCalls}
+                    checkpoint={checkpoint}
+                    onSelectRun={selectRun}
+                    onChanged={refreshWorkspace}
+                  />
+                </div>
+              )}
             </div>
 
             {timeline.map((item) => {
@@ -437,7 +737,8 @@ export default function Workspace({
                     key={item.artifact.id}
                     artifact={item.artifact}
                     streaming={streamingId === item.artifact.id}
-                    thinking={thinkingByArtifact[item.artifact.id]}
+                    thinking={thinkingByArtifact[item.artifact.id]?.text}
+                    thinkingTruncated={thinkingByArtifact[item.artifact.id]?.truncated}
                   />
                 );
               }
@@ -450,6 +751,29 @@ export default function Workspace({
                 </div>
               );
             })}
+            {/* agent 已调度但现场流尚未开卡(如进入执行器前的准备间隙)也展示执行态 */}
+            {!liveStep && status === "building" && currentAgent && (
+              <div className="fade-up flex items-center gap-3 rounded-2xl border border-ink-300/40 bg-white px-4 py-3 shadow-sm">
+                <span
+                  className="flex h-8 w-8 flex-none items-center justify-center rounded-lg text-base"
+                  style={{ background: `${AGENTS[currentAgent].color}18` }}
+                >
+                  {AGENTS[currentAgent].emoji}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold">
+                    {AGENTS[currentAgent].name} <span className="font-normal text-ink-500">· {AGENTS[currentAgent].title}</span>
+                  </div>
+                  <div className="text-xs text-ink-400">
+                    {latestNotice?.kind === "retry" ? "正在准备自纠重试…" : "正在准备上下文并调度模型…"}
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1.5 text-xs text-brand-600">
+                  <i className="pulse-dot h-1.5 w-1.5 rounded-full bg-brand-500" />
+                  执行中
+                </span>
+              </div>
+            )}
             {liveStep && (
               <ArtifactCard
                 key={liveStep.id}
@@ -467,8 +791,9 @@ export default function Workspace({
                   run_id: null,
                 }}
                 streaming
-                thinking={liveStep.thinking}
-                thinkingStreaming
+                activityPhase={liveStep.phase}
+                thinking={liveStep.thinking || undefined}
+                thinkingStreaming={liveStep.phase === "thinking"}
               />
             )}
             {error && <p className="px-1 text-sm text-red-500">⚠️ {error}</p>}
@@ -476,7 +801,7 @@ export default function Workspace({
 
           {/* 人工确认门卡片 */}
           {waitingGate && gate && (
-            <div className="fade-up flex-none rounded-2xl border border-amber-300 bg-amber-50 p-4 shadow-sm">
+            <div ref={gateRef} role="alert" aria-live="polite" className="fade-up flex-none rounded-2xl border-2 border-amber-400 bg-amber-50 p-4 shadow-md">
               <div className="flex items-start gap-3">
                 <span className="text-xl">🛎️</span>
                 <div className="min-w-0 flex-1">
@@ -548,12 +873,12 @@ export default function Workspace({
                     ? "AI 团队正在工作,完成后可继续迭代…"
                     : "继续输入指令,迭代你的应用…(如:把主题改成蓝色)"
               }
-              disabled={status === "building"}
+              disabled={status === "building" && !waitingGate}
               className="flex-1 resize-none rounded-xl px-3 py-2 text-sm outline-none placeholder:text-ink-300 disabled:bg-white"
             />
             <button
               onClick={send}
-              disabled={sending || status === "building" || !input.trim()}
+              disabled={sending || (status === "building" && !waitingGate) || !input.trim()}
               className="rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-700 disabled:opacity-40"
             >
               {sending ? "发送中" : "发送"}
@@ -563,7 +888,8 @@ export default function Workspace({
 
         {/* 右栏:应用预览 / IDE 代码编辑 / 文档 */}
         <section className="min-h-0">
-          <SandboxProvider>
+          {/* key=project.id:切换项目时强制重建沙箱,保证每个项目独立的运行空间 */}
+          <SandboxProvider key={project.id}>
             <PreviewPane
               files={files}
               artifacts={artifacts}
@@ -572,6 +898,7 @@ export default function Workspace({
               slug={project.slug}
               projectId={project.id}
               onFilesChange={setFiles}
+              onRefresh={refreshWorkspace}
             />
           </SandboxProvider>
         </section>

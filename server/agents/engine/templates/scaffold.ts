@@ -4,12 +4,12 @@ import type { AppSpec } from "../intent";
  * 工程脚手架:同一套 TSX 组件源码 → 两种产物形态(仿 Atoms 双模式)。
  *
  * 1. 完整工程:Vite + React + TS + Tailwind,原样输出组件文件,供目录树/下载/沙箱运行
- * 2. preview.html:剥离 import/export 后拼接组件源码,CDN 引入 React 18 UMD +
- *    Babel standalone 浏览器端编译 TSX,iframe 0 构建即时预览
+ * 2. preview.html:保留各文件模块边界,CDN 引入 React 18 UMD + Babel standalone
+ *    浏览器端编译 CommonJS 并按相对路径加载,iframe 0 构建即时预览
  *
  * 组件源码约定(模板必须遵守):
- * - 仅允许依赖 react 与其他组件文件;hooks 在 preview 版由头部解构 React 提供
- * - 组件间用默认导出/导入;类型集中在 src/types.ts(拼接时置于最前)
+ * - 仅允许依赖 react 与其他组件文件
+ * - 组件间用默认导出/导入;共享类型与工具模块使用命名导出
  * - 主题色一律用 CSS 变量 var(--accent) + Tailwind 静态类名(如 bg-[var(--accent)]),
  *   禁止动态拼接类名(工程版 Tailwind 构建时扫描无法识别)
  */
@@ -24,16 +24,9 @@ export interface GeneratedFile {
   content: string;
 }
 
-/** 剥离模块语法,供 preview.html 单作用域拼接(仅对受控模板源码有效) */
-function stripModuleSyntax(code: string): string {
-  return code
-    .split("\n")
-    .filter((line) => !/^\s*import\s/.test(line))
-    .join("\n")
-    .replace(/^export\s+default\s+function\s+/gm, "function ")
-    .replace(/^export\s+(?:async\s+)?(function|const|let|interface|type|class)\s/gm, "$1 ")
-    .replace(/^export\s+default\s+\w+;?\s*$/gm, "")
-    .replace(/^export\s*\{[^}]*\};?\s*$/gm, "");
+/** 防止源码字符串中的 </script> 提前关闭原始文本元素 */
+function escapeScriptSource(code: string): string {
+  return code.replace(/<\/script/gi, "<\\/script");
 }
 
 function pkgJson(spec: AppSpec): string {
@@ -114,6 +107,18 @@ import "./index.css";
 createRoot(document.getElementById("root")!).render(<App />);
 `;
 
+/** 项目空间存储助手:所有 localStorage 键经 storageKey() 生成,按项目 slug 隔离,跨项目不可见 */
+function storageTs(spec: AppSpec): string {
+  return `/** 项目空间:${spec.workspace ?? "shared"}(每个项目独立工作区) */
+export const WORKSPACE = ${JSON.stringify(spec.workspace ?? "shared")};
+
+/** 统一生成本项目命名空间下的 localStorage 键,禁止写死全局 key */
+export function storageKey(name: string): string {
+  return "atoms:" + WORKSPACE + ":" + name;
+}
+`;
+}
+
 function indexCss(spec: AppSpec): string {
   return `@import "tailwindcss";
 
@@ -128,12 +133,13 @@ body {
 `;
 }
 
-/** preview.html:CDN React 18 UMD + Babel 编译内联 TSX,零构建即时预览 */
+/** preview.html:按文件编译 CommonJS 并解析相对导入,避免不同模块的同名声明互相污染 */
 function previewHtml(spec: AppSpec, components: ComponentFile[]): string {
-  const source = components
-    .filter((c) => c.path !== "src/main.tsx" && /\.tsx?$/.test(c.path))
-    .map((c) => `// ---- ${c.path} ----\n${stripModuleSyntax(c.content)}`)
-    .join("\n\n");
+  const modules = [
+    ...components.filter((c) => c.path !== "src/main.tsx" && /\.tsx?$/.test(c.path)),
+    { path: "src/storage.ts", content: storageTs(spec) },
+  ];
+  const storageNamespace = `atoms:${spec.workspace ?? "shared"}`;
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -150,9 +156,13 @@ function previewHtml(spec: AppSpec, components: ComponentFile[]): string {
 </head>
 <body>
 <div id="root"></div>
-<script type="text/tsx" id="app-source">
-${source}
-</script>
+${modules
+  .map(
+    (module) => `<script type="text/tsx" class="module-source" data-path="${module.path}"${module.path === "src/App.tsx" ? ' id="app-source"' : ""}>
+${escapeScriptSource(module.content)}
+</script>`
+  )
+  .join("\n")}
 <script>
 (function () {
   var rootEl = document.getElementById("root");
@@ -164,15 +174,53 @@ ${source}
     rootEl.appendChild(pre);
   }
   try {
-    // React hooks 在编译后的组件代码作用域内可用
-    var hooks = ["useState","useEffect","useMemo","useRef","useCallback","Fragment"];
-    var destructure = "const {" + hooks.join(",") + "} = React;";
-    var src = document.getElementById("app-source").textContent;
-    var compiled = Babel.transform(src, { filename: "app.tsx", presets: ["react", "typescript"] }).code;
-    var boot = destructure + "\\n" + compiled + "\\nReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));";
-    var el = document.createElement("script");
-    el.textContent = boot;
-    document.body.appendChild(el);
+    window.__ATOMS_WORKSPACE__ = ${JSON.stringify(spec.workspace ?? "shared")};
+    window.__ATOMS_STORAGE_PREFIX__ = ${JSON.stringify(storageNamespace)};
+    var sources = {};
+    document.querySelectorAll("script.module-source").forEach(function (el) {
+      sources[el.getAttribute("data-path")] = el.textContent;
+    });
+    var cache = {};
+    function normalize(path) {
+      var parts = [];
+      path.split("/").forEach(function (part) {
+        if (!part || part === ".") return;
+        if (part === "..") parts.pop();
+        else parts.push(part);
+      });
+      return parts.join("/");
+    }
+    function resolve(from, request) {
+      if (request === "react") return request;
+      if (request.charAt(0) !== ".") throw new Error("即时预览不支持外部依赖 " + request);
+      var parent = from.split("/");
+      parent.pop();
+      var base = normalize(parent.join("/") + "/" + request);
+      var candidates = [base, base + ".ts", base + ".tsx", base + "/index.ts", base + "/index.tsx"];
+      for (var i = 0; i < candidates.length; i++) {
+        if (sources[candidates[i]]) return candidates[i];
+      }
+      throw new Error("找不到模块 " + request + "(由 " + from + " 导入)");
+    }
+    function load(path) {
+      if (path === "react") return React;
+      if (cache[path]) return cache[path].exports;
+      var source = sources[path];
+      if (!source) throw new Error("缺少模块 " + path);
+      var module = { exports: {} };
+      cache[path] = module;
+      var compiled = Babel.transform(source, {
+        filename: path,
+        presets: ["react", "typescript"],
+        plugins: ["transform-modules-commonjs"]
+      }).code;
+      var execute = new Function("require", "module", "exports", "React", compiled + "\\n//# sourceURL=atoms-preview://" + path);
+      execute(function (request) { return load(resolve(path, request)); }, module, module.exports, React);
+      return module.exports;
+    }
+    var App = load("src/App.tsx").default;
+    if (typeof App !== "function") throw new Error("src/App.tsx 未默认导出根组件");
+    ReactDOM.createRoot(rootEl).render(React.createElement(App));
   } catch (e) {
     fail(e && e.message ? e.message : String(e));
   }
@@ -222,6 +270,7 @@ export function scaffold(spec: AppSpec, components: ComponentFile[]): GeneratedF
     { path: "index.html", content: viteIndexHtml(spec) },
     { path: "preview.html", content: previewHtml(spec, components) },
     { path: "src/main.tsx", content: MAIN_TSX },
+    { path: "src/storage.ts", content: storageTs(spec) },
     { path: "src/index.css", content: indexCss(spec) },
     ...components,
     { path: "README.md", content: readme(spec) },

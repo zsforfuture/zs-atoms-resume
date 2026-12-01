@@ -24,10 +24,41 @@ export type GateId = "prd" | "architecture" | "delivery";
 
 export type RunStatus = "active" | "done" | "error" | "cancelled";
 
-/** 一次状态机执行的上下文(对应 runs 表) */
+export type UsageSource = "provider" | "estimated" | "mixed" | "unavailable";
+
+export interface TokenUsage {
+  input: number;
+  output: number;
+  reasoning: number;
+  cachedInput: number;
+  total: number;
+  source: Exclude<UsageSource, "mixed">;
+}
+
+export interface RunBudgetPolicy {
+  maxSteps: number;
+  maxLlmCalls: number;
+  maxTokens: number;
+  maxToolCalls: number;
+  maxRuntimeMs: number;
+}
+
+export type RunBudgetPatch = Partial<RunBudgetPolicy>;
+
+export type RunTerminationCode =
+  | "budget_steps"
+  | "budget_tokens"
+  | "budget_llm_calls"
+  | "budget_tool_calls"
+  | "run_timeout"
+  | "user_cancelled"
+  | "execution_error";
+
+/** 一次状态机执行的上下文(对应 runs 表);历史 run 的计数为 null,表示迁移前未知 */
 export interface Run {
   id: string;
   project_id: string;
+  run_no: number;
   state: MachineState;
   attempt: number;
   rollback_count: number;
@@ -37,8 +68,116 @@ export interface Run {
   gate: GateId | null;
   gate_at: string | null;
   status: RunStatus;
+  policy_json: string;
+  context_json: string | null;
+  feedback: string | null;
+  auto_confirm: number;
+  step_count: number | null;
+  llm_call_count: number | null;
+  tool_call_count: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  reasoning_tokens: number | null;
+  total_tokens: number | null;
+  usage_source: UsageSource;
+  remaining_runtime_ms: number;
+  deadline_at: string | null;
+  termination_code: RunTerminationCode | null;
+  termination_detail: string | null;
+  resume_count: number;
   created_at: string;
   updated_at: string;
+  finished_at: string | null;
+}
+
+export type RunStepStatus = "running" | "done" | "error" | "aborted" | "interrupted";
+
+export interface RunStepRecord {
+  id: string;
+  run_id: string;
+  step_key: string;
+  state: MachineState;
+  role: AgentRole;
+  attempt: number;
+  status: RunStepStatus;
+  model: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  usage_source: UsageSource;
+  llm_call_count: number;
+  tool_call_count: number;
+  latency_ms: number;
+  thinking: string | null;
+  thinking_truncated: number;
+  context_json: string | null;
+  error: string | null;
+  artifact_id: string | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export type LlmCallStatus = "running" | "done" | "error" | "aborted" | "interrupted";
+
+export interface LlmCallRecord {
+  id: string;
+  run_id: string;
+  step_key: string;
+  provider: string;
+  model: string;
+  status: LlmCallStatus;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  usage_source: UsageSource;
+  reserved_tokens: number;
+  ttft_ms: number | null;
+  latency_ms: number;
+  error_code: string | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface HandoffPacket {
+  schemaVersion: 1;
+  objective: string;
+  currentState: MachineState;
+  nextAction: string;
+  decisions: string[];
+  constraints: string[];
+  pendingIssues: string[];
+  artifactRefs: { id: string; type: ArtifactType; version: number; title: string }[];
+  files: { path: string; size: number }[];
+  feedback: string | null;
+  messageCursor: number;
+}
+
+export function defaultRunBudgetPolicy(): RunBudgetPolicy {
+  return {
+    maxSteps: Number(process.env.ATOMS_MAX_RUN_STEPS ?? 40),
+    maxLlmCalls: Number(process.env.ATOMS_MAX_LLM_CALLS ?? 60),
+    maxTokens: Number(process.env.ATOMS_MAX_RUN_TOKENS ?? 300_000),
+    maxToolCalls: Number(process.env.ATOMS_MAX_TOOL_CALLS ?? 50),
+    maxRuntimeMs: Number(process.env.ATOMS_MAX_RUN_TIME_MS ?? 900_000),
+  };
+}
+
+export function parseRunBudgetPolicy(run: Pick<Run, "policy_json">): RunBudgetPolicy {
+  const fallback = defaultRunBudgetPolicy();
+  try {
+    const value = JSON.parse(run.policy_json) as Partial<RunBudgetPolicy>;
+    return {
+      maxSteps: Number(value.maxSteps ?? fallback.maxSteps),
+      maxLlmCalls: Number(value.maxLlmCalls ?? fallback.maxLlmCalls),
+      maxTokens: Number(value.maxTokens ?? fallback.maxTokens),
+      maxToolCalls: Number(value.maxToolCalls ?? fallback.maxToolCalls),
+      maxRuntimeMs: Number(value.maxRuntimeMs ?? fallback.maxRuntimeMs),
+    };
+  } catch {
+    return fallback;
+  }
 }
 
 /** 状态机检查点(对应 checkpoints 表):进入执行态前保存,出错时回溯恢复 */
@@ -50,6 +189,7 @@ export interface Checkpoint {
   artifact_versions: string;
   files_snapshot: string;
   message_cursor: string;
+  context_snapshot: string | null;
   created_at: string;
 }
 
@@ -165,6 +305,8 @@ export const PIPELINE_ORDER: AgentRole[] = ["analyst", "pm", "architect", "engin
  * 现场流:一个正在生成中的步骤(非持久化)。
  * 流式期间仅存在于前端内存,成功后由 step_end(ok) 携带的真实 Artifact 替代。
  */
+export type StepPhase = "waiting" | "thinking" | "generating" | "validating" | "retrying";
+
 export interface LiveStep {
   /** 合成流 ID:`${runId}:${state}:${attempt}`,非 artifact 行 ID */
   id: string;
@@ -173,8 +315,12 @@ export interface LiveStep {
   title: string;
   /** 正文累积(SSE step_delta 逐 token 追加) */
   content: string;
-  /** 思考过程累积(灰色折叠区,刷新即失) */
+  /** 思考过程累积(灰色折叠区,成功步骤由 run_steps 持久化) */
   thinking: string;
+  /** 当前步骤阶段与前端接收活动时间,用于区分慢响应和真正卡死 */
+  phase: StepPhase;
+  startedAt: number;
+  lastActivityAt: number;
 }
 
 /** SSE 事件协议 */
@@ -191,9 +337,14 @@ export type ServerEvent =
   | { kind: "state"; state: MachineState; from: MachineState }
   | { kind: "gate"; phase: GateId; artifact?: Artifact }
   | { kind: "retry"; role: AgentRole; attempt: number; reason: string }
+  | { kind: "call_retry"; runId: string; attempt: number; maxRetries: number; reason: string; delayMs: number }
+  | { kind: "context_compacted"; runId: string; beforeTokens: number; afterTokens: number; contextWindow: number; threshold: number }
   | { kind: "rollback"; fromState: MachineState; toState: MachineState; reason: string }
-  | { kind: "resumed"; reason?: string }
+  | { kind: "resumed"; reason?: string; run?: Run }
+  | { kind: "run_metrics"; run: Run }
+  | { kind: "run_end"; run: Run }
   /** 现场流(非持久化):步骤开始 → 逐 delta 推送正文/思考 → 结束(成功携带已落库 Artifact) */
   | { kind: "step_start"; id: string; runId: string; role: AgentRole; state: MachineState; attempt: number; type: ArtifactType; title: string }
   | { kind: "step_delta"; id: string; channel: "text" | "thinking"; delta: string }
-  | { kind: "step_end"; id: string; ok: boolean; artifact?: Artifact; reason?: string };
+  | { kind: "step_phase"; id: string; phase: StepPhase }
+  | { kind: "step_end"; id: string; ok: boolean; artifact?: Artifact; step?: RunStepRecord; reason?: string };

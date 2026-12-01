@@ -1,34 +1,45 @@
 import { makeDesign } from "../engine";
 import { getActiveLlm } from "../../llm/client";
-import { callLlmStream, ExecError } from "./helpers";
+import { callLlmStream, ExecError, requirementContext, summarize, thinkPhase, withThinking } from "./helpers";
+import { RunTerminationError } from "../machine/runControl";
+import { formatRunHandoff, latestActiveArtifact, selectDocument } from "../context";
 import type { Executor } from "../machine/types";
 
-/** 产品经理:LLM 规划功能与页面(引用上游 PRD 摘要),校验失败重试,调用失败降级规则引擎 */
+/** 产品经理:先思考再规划功能与页面(引用 PRD 摘要与历史对话);仅未配置 LLM 时使用规则引擎 */
+
+const THINK_SYSTEM =
+  "你是资深产品经理。这是内部思考阶段:基于 PRD 与本轮指令,思考功能清单怎么组织、页面信息架构怎么搭、上一版设计(如有)怎么改。只输出思考本身,250 字以内,不要输出设计方案。";
+
+const DESIGN_SYSTEM =
+  "你是资深产品经理。基于 PRD 与需求上下文(含你的内部思考)输出设计方案(Markdown),必须包含「# 设计方案」标题与:功能清单(P0 逐条)、页面结构(信息架构与布局)、视觉规范(主色/字体/圆角/阴影)、交互设计(核心操作与空状态)。若存在上一版设计且要求修订,请增量修改。全文 650 字内。";
+
 export const pmExecutor: Executor = {
   role: "pm",
   async run(ctx) {
     const { spec, feedback } = ctx;
-    const prd = ctx.artifacts.filter((a) => a.type === "prd" && !a.superseded).at(-1)?.content ?? "";
+    const prd = selectDocument(latestActiveArtifact(ctx.artifacts, "prd"), 6000);
+    const design = selectDocument(latestActiveArtifact(ctx.artifacts, "design"), 3000);
+    ctx.stream.context(prd.meta);
 
     if (getActiveLlm()) {
       try {
         ctx.stream.start({ type: "design", title: `设计方案 · ${spec.appName}` });
+        const thinking = await thinkPhase(ctx, THINK_SYSTEM, `${requirementContext(ctx)}\n\n最新生效 PRD:\n${prd.text}`, 1600);
+        ctx.stream.phase("generating");
         const { content } = await callLlmStream(
           ctx.run.id,
           [
-            {
-              role: "system",
-              content:
-                "你是资深产品经理。根据 PRD 输出设计方案(Markdown),必须包含「# 设计方案」标题与:功能清单(P0 逐条)、页面结构(信息架构与布局)、视觉规范(主色/字体/圆角/阴影)、交互设计(核心操作与空状态)。600 字内。",
-            },
+            { role: "system", content: DESIGN_SYSTEM },
             {
               role: "user",
-              content: `应用:${spec.appName}(${spec.tagline})\n主色:${spec.accentName} ${spec.accent}\n需求:${spec.prompt}\n\nPRD 摘要:\n${prd.slice(0, 1500)}${feedback ? `\n\n修订意见:${feedback}` : ""}`,
+              content: `${requirementContext(ctx)}\n应用:${spec.appName}(${spec.tagline})\n主色:${spec.accentName} ${spec.accent}\n\n最新生效 PRD:\n${prd.text}${
+                design.text ? `\n\n上一版设计方案(增量修订基底):\n${design.text}` : ""
+              }${feedback ? `\n\n修订意见:${feedback}` : ""}${formatRunHandoff(ctx.run)}${withThinking("\n\n===== 你的内部思考(参考,请勿原文照搬) =====\n", thinking)}`,
             },
           ],
           {
-            maxTokens: 1200,
-            timeoutMs: 25_000,
+            maxTokens: 3200,
+            timeoutMs: 60_000,
             onText: (d) => ctx.stream.text(d),
             onThinking: (d) => ctx.stream.thinking(d),
           }
@@ -38,12 +49,14 @@ export const pmExecutor: Executor = {
         }
         return {
           artifact: { type: "design", title: `设计方案 · ${spec.appName}`, content },
-          summary: `设计方案就绪(LLM):${spec.features.length} 项 P0 功能已排定,等待架构师拆解。`,
+          summary: `设计方案就绪:${summarize(content) || "P0 功能与页面结构已排定"}${
+            design.text ? "(基于上一版增量修订)" : ""
+          },等待架构师拆解。`,
         };
       } catch (err) {
-        // 结构校验失败且本轮尚未自纠 → 状态机重试(带改进反馈);
-        // 已自纠或基础设施错误(网络/超时)→ 降级内置规则引擎,保证自动任务可交付
-        if (err instanceof ExecError && ctx.run.attempt < 1) throw err;
+        // 已配置 LLM 时不再静默降级模板:结构/网络问题一律交状态机自纠重试 → 回滚 → 终止
+        if (err instanceof RunTerminationError || err instanceof ExecError) throw err;
+        throw new ExecError(`产品设计 LLM 调用失败:${err instanceof Error ? err.message : String(err)}`);
       }
     }
 

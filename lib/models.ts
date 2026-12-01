@@ -13,6 +13,12 @@ export interface ModelDef {
   envKey: string;
   /** 可选:通过该环境变量覆盖 baseUrl(代理 / 网关 / mock) */
   envBaseUrl: string;
+  /** 是否返回/支持推理通道;普通对话模型不伪造思考 */
+  supportsThinking?: boolean;
+  /** OpenAI 兼容流是否声明 include_usage */
+  supportsStreamUsage?: boolean;
+  /** 模型上下文窗口;用于在 80% 阈值主动压缩 Prompt */
+  contextWindow: number;
 }
 
 export const MODEL_CATALOG: ModelDef[] = [
@@ -25,6 +31,8 @@ export const MODEL_CATALOG: ModelDef[] = [
     model: "deepseek-chat",
     envKey: "DEEPSEEK_API_KEY",
     envBaseUrl: "DEEPSEEK_BASE_URL",
+    supportsStreamUsage: true,
+    contextWindow: 128_000,
   },
   {
     id: "deepseek-reasoner",
@@ -35,6 +43,9 @@ export const MODEL_CATALOG: ModelDef[] = [
     model: "deepseek-reasoner",
     envKey: "DEEPSEEK_API_KEY",
     envBaseUrl: "DEEPSEEK_BASE_URL",
+    supportsThinking: true,
+    supportsStreamUsage: true,
+    contextWindow: 128_000,
   },
   {
     id: "gpt-4o-mini",
@@ -45,6 +56,8 @@ export const MODEL_CATALOG: ModelDef[] = [
     model: "gpt-4o-mini",
     envKey: "OPENAI_API_KEY",
     envBaseUrl: "OPENAI_BASE_URL",
+    supportsStreamUsage: true,
+    contextWindow: 128_000,
   },
   {
     id: "gpt-4o",
@@ -55,6 +68,8 @@ export const MODEL_CATALOG: ModelDef[] = [
     model: "gpt-4o",
     envKey: "OPENAI_API_KEY",
     envBaseUrl: "OPENAI_BASE_URL",
+    supportsStreamUsage: true,
+    contextWindow: 128_000,
   },
   {
     id: "claude-haiku-4-5",
@@ -65,6 +80,8 @@ export const MODEL_CATALOG: ModelDef[] = [
     model: "claude-haiku-4-5",
     envKey: "ANTHROPIC_API_KEY",
     envBaseUrl: "ANTHROPIC_BASE_URL",
+    supportsThinking: true,
+    contextWindow: 200_000,
   },
   {
     id: "claude-sonnet-4-5",
@@ -75,10 +92,12 @@ export const MODEL_CATALOG: ModelDef[] = [
     model: "claude-sonnet-4-5",
     envKey: "ANTHROPIC_API_KEY",
     envBaseUrl: "ANTHROPIC_BASE_URL",
+    supportsThinking: true,
+    contextWindow: 200_000,
   },
 ];
 
-export const DEFAULT_MODEL_ID = "deepseek-chat";
+export const DEFAULT_MODEL_ID = "deepseek-reasoner";
 
 export function findModel(id: string | null | undefined): ModelDef {
   return MODEL_CATALOG.find((m) => m.id === id) ?? MODEL_CATALOG.find((m) => m.id === DEFAULT_MODEL_ID)!;

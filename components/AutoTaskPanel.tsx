@@ -109,6 +109,7 @@ export default function AutoTaskPanel({ open, onClose, onSaved }: { open: boolea
   }
 
   const runningCount = logs.filter((l) => l.status === "running").length;
+  const runningTaskIds = new Set(logs.filter((log) => log.status === "running").map((log) => log.task_id));
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/40 p-4" onClick={onClose}>
@@ -155,10 +156,10 @@ export default function AutoTaskPanel({ open, onClose, onSaved }: { open: boolea
                 <span className="ml-auto flex gap-1.5">
                   <button
                     onClick={() => runTask(task)}
-                    disabled={busy === `run-${task.id}`}
+                    disabled={busy === `run-${task.id}` || runningTaskIds.has(task.id)}
                     className="rounded-lg border border-brand-500/50 px-2.5 py-1 text-xs font-medium text-brand-600 transition hover:bg-brand-50 disabled:opacity-40"
                   >
-                    {busy === `run-${task.id}` ? "启动中…" : "▶ 立即执行"}
+                    {busy === `run-${task.id}` ? "启动中…" : runningTaskIds.has(task.id) ? "执行中" : "▶ 立即执行"}
                   </button>
                   <button
                     onClick={() => removeTask(task)}
@@ -263,6 +264,11 @@ export default function AutoTaskPanel({ open, onClose, onSaved }: { open: boolea
                       </span>
                     )}
                     {log.status === "error" && <span className="text-red-500">{log.error}</span>}
+                    {log.status !== "success" && log.project_id && (
+                      <Link href={`/p/${log.project_id}`} onClick={onClose} className="ml-2 font-medium text-brand-600 hover:underline">
+                        检查项目与恢复 →
+                      </Link>
+                    )}
                   </div>
                 </li>
               ))}

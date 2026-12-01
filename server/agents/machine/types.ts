@@ -1,4 +1,4 @@
-import type { AgentRole, AppFile, Artifact, ArtifactType, Project, Run } from "@/lib/types";
+import type { AgentRole, AppFile, Artifact, ArtifactType, MachineState, Project, Run, StepPhase } from "@/lib/types";
 import type { AppSpec } from "../engine";
 
 /**
@@ -15,12 +15,14 @@ export interface StepResult {
   qa?: { passed: boolean; failures: string[] };
   /** 工程师专用:变更后的完整文件集(由 runner 落库后转为 AppFile) */
   files?: { path: string; content: string }[];
+  /**
+   * 总管(planning)专用:LLM 基于项目状态判定的续作环节。
+   * 允许跳过已完成/未变更的 SOP 环节(如历史产物齐全时直接从 coding 继续)。
+   */
+  nextState?: MachineState;
 }
 
-/**
- * 现场流(非持久化):步骤执行期间把正文/思考逐块推给前端,
- * 成功前不落库 —— commit 一次性写入 artifact 行,abort 零残留。
- */
+/** 现场流只负责 SSE delta、思考快照与上下文元数据,不直接写业务产物 */
 export interface StepStream {
   /** 开始一条现场流(必须在任何 text/thinking 之前调用) */
   start(meta: { type: ArtifactType; title: string }): void;
@@ -28,9 +30,13 @@ export interface StepStream {
   text(delta: string): void;
   /** 推送思考增量(客户端灰色折叠区) */
   thinking(delta: string): void;
-  /** 步骤成功后落库并发布 step_end(ok):createArtifactVersion + 全文一次性写入 */
-  commit(content: string): Artifact;
-  /** 失败/自纠重试:发布 step_end(!ok),无 DB 残留 */
+  /** 推送等待、思考、生成、校验等明确阶段 */
+  phase(phase: StepPhase): void;
+  /** 记录本步实际选择的 Artifact/文件与裁剪原因 */
+  context(meta: unknown): void;
+  /** 成功/失败尝试共用的持久化快照 */
+  snapshot(): { thinking: string; thinkingTruncated: boolean; contextJson: string | null };
+  /** 失败/自纠重试:发布 step_end(!ok),由 runner 保留失败审计 */
   abort(reason: string): void;
 }
 
@@ -42,6 +48,8 @@ export interface ExecutorContext {
   feedback: string | null;
   artifacts: Artifact[];
   files: AppFile[];
+  /** 原始需求以来的对话历史(用户 / 系统 / Agent 总结,预算内截断) */
+  history: string;
   /** 现场流通道(每步由 runner 注入;执行器先 start 再喂 text/thinking) */
   stream: StepStream;
 }

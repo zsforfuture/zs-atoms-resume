@@ -7,15 +7,19 @@ import { createFile, deleteFile, saveFile } from "@/lib/api/files";
 import { downloadProjectZip } from "@/lib/download";
 import FileTree from "./ide/FileTree";
 import CodeEditor from "./ide/CodeEditor";
-import RunLog from "./ide/RunLog";
 import { useSandbox } from "./ide/SandboxProvider";
 
 type Tab = "preview" | "code" | "docs";
-type ViewMode = "static" | "sandbox";
+
+/** 预览加载中转圈动画(纯 CSS,border 旋转) */
+function Spinner() {
+  return <div className="h-9 w-9 animate-spin rounded-full border-[3px] border-brand-100 border-t-brand-600" />;
+}
 
 /**
- * 右栏面板:应用预览(静态 srcDoc / 浏览器沙箱运行)、
- * IDE 代码编辑(目录树 + Monaco + 运行日志)与协作文档,三 tab 切换。
+ * 右栏面板:应用预览(静态 srcDoc + 加载动画/刷新)、
+ * IDE 代码编辑(目录树 + Monaco)与协作文档,三 tab 切换。
+ * 沙箱运行(WebContainers)入口已隐藏,仅保留写同步能力供未来恢复。
  */
 export default function PreviewPane({
   files,
@@ -25,6 +29,7 @@ export default function PreviewPane({
   slug,
   projectId,
   onFilesChange,
+  onRefresh,
 }: {
   files: AppFile[];
   artifacts: Artifact[];
@@ -33,14 +38,27 @@ export default function PreviewPane({
   slug: string;
   projectId: string;
   onFilesChange: (files: AppFile[]) => void;
+  /** 从服务端重新拉取项目/文件/产物数据(与 Workspace 的刷新逻辑复用) */
+  onRefresh?: () => Promise<void> | void;
 }) {
   const [tab, setTab] = useState<Tab>("preview");
-  const [viewMode, setViewMode] = useState<ViewMode>("static");
+  const [previewLoading, setPreviewLoading] = useState(true);
   const [refreshKey, setRefreshKey] = useState(0);
   const [filePath, setFilePath] = useState("index.html");
   const [docId, setDocId] = useState<string | null>(null);
-  const [showLog, setShowLog] = useState(false);
-  const { url, writeFile, error: sandboxError, supported } = useSandbox();
+  const { writeFile } = useSandbox();
+
+  /** 刷新预览:先重拉数据(可选),再强制重挂 iframe 触发加载动画 */
+  const handleRefresh = useCallback(async () => {
+    setPreviewLoading(true);
+    try {
+      await onRefresh?.();
+    } catch {
+      /* 拉取失败时仍重挂 iframe,用当前已加载内容兜底 */
+    } finally {
+      setRefreshKey((k) => k + 1);
+    }
+  }, [onRefresh]);
 
   // 即时预览优先 preview.html(双模式产物),回退旧版单文件 index.html
   const indexHtml = (files.find((f) => f.path === "preview.html") ?? files.find((f) => f.path === "index.html"))?.content;
@@ -98,37 +116,12 @@ export default function PreviewPane({
           </button>
         ))}
 
-        {tab === "preview" && (
-          <div className="ml-2 flex items-center gap-0.5 rounded-lg bg-ink-100 p-0.5">
-            {(["static", "sandbox"] as ViewMode[]).map((m) => (
-              <button
-                key={m}
-                onClick={() => setViewMode(m)}
-                className={`rounded-md px-2.5 py-1 text-xs transition ${
-                  viewMode === m ? "bg-white font-medium text-ink-700 shadow-sm" : "text-ink-500 hover:text-ink-700"
-                }`}
-              >
-                {m === "static" ? "静态预览" : "沙箱运行"}
-              </button>
-            ))}
-          </div>
-        )}
-
         <div className="ml-auto flex items-center gap-2">
-          {tab === "preview" && viewMode === "sandbox" && (
+          {tab === "preview" && (
             <button
-              onClick={() => setRefreshKey((k) => k + 1)}
+              onClick={() => void handleRefresh()}
               className="rounded-lg border border-ink-300/50 px-2.5 py-1 text-xs text-ink-500 hover:border-brand-500 hover:text-brand-600"
-              title="刷新沙箱预览"
-            >
-              ⟳
-            </button>
-          )}
-          {tab === "preview" && viewMode === "static" && (
-            <button
-              onClick={() => setRefreshKey((k) => k + 1)}
-              className="rounded-lg border border-ink-300/50 px-2.5 py-1 text-xs text-ink-500 hover:border-brand-500 hover:text-brand-600"
-              title="刷新预览"
+              title="刷新预览(重新拉取最新产物)"
             >
               ⟳
             </button>
@@ -154,42 +147,56 @@ export default function PreviewPane({
 
       <div className="relative flex-1 overflow-hidden">
         {tab === "preview" &&
-          (viewMode === "sandbox" ? (
-            url ? (
+          (indexHtml ? (
+            <div className="relative h-full w-full">
               <iframe
-                key={`${refreshKey}-${url}`}
-                src={url}
-                title="沙箱运行预览"
-                sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
-                className="h-full w-full border-0 bg-white"
+                key={refreshKey}
+                srcDoc={indexHtml}
+                title="应用预览"
+                sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                onLoad={() => setPreviewLoading(false)}
+                className="h-full w-full border-0"
               />
-            ) : (
-              <div className="h-full">
-                <RunLog files={files} />
-                {sandboxError && supported === false && (
-                  <p className="absolute inset-x-0 bottom-3 mx-auto w-fit rounded-full bg-amber-50 px-4 py-1.5 text-xs text-amber-600 shadow">
-                    当前环境不支持浏览器沙箱,请使用「静态预览」查看应用
-                  </p>
-                )}
-              </div>
-            )
-          ) : indexHtml ? (
-            <iframe
-              key={refreshKey}
-              srcDoc={indexHtml}
-              title="应用预览"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-              className="h-full w-full border-0"
-            />
+              {previewLoading && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-white">
+                  <Spinner />
+                  <p className="text-xs text-ink-500">正在加载预览…</p>
+                </div>
+              )}
+            </div>
           ) : (
             <div className="flex h-full flex-col items-center justify-center gap-3 text-ink-500">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-brand-50 text-2xl">
-                {status === "building" ? <span className="pulse-dot">⚙️</span> : "🧩"}
-              </div>
-              <p className="text-sm">
-                {status === "building" ? `${agent ? `${agent.emoji} ${agent.name}(${agent.title})正在工作…` : "AI 团队准备中…"}` : "暂无应用产物"}
-              </p>
-              <p className="text-xs text-ink-300">应用生成后将在此实时预览</p>
+              {status === "building" ? (
+                <>
+                  <Spinner />
+                  <p className="text-sm">
+                    {agent ? `${agent.emoji} ${agent.name}(${agent.title})正在工作…` : "AI 团队准备中…"}
+                  </p>
+                  <p className="text-xs text-ink-300">应用生成后将在此实时预览</p>
+                </>
+              ) : status === "error" ? (
+                <>
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-red-50 text-2xl">⚠️</div>
+                  <p className="text-sm">应用生成失败</p>
+                  <button
+                    onClick={() => void handleRefresh()}
+                    className="rounded-lg border border-ink-300/50 px-3 py-1.5 text-xs text-ink-500 hover:border-brand-500 hover:text-brand-600"
+                  >
+                    ⟳ 刷新重试
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-brand-50 text-2xl">🧩</div>
+                  <p className="text-sm">暂无应用产物</p>
+                  <button
+                    onClick={() => void handleRefresh()}
+                    className="rounded-lg border border-ink-300/50 px-3 py-1.5 text-xs text-ink-500 hover:border-brand-500 hover:text-brand-600"
+                  >
+                    ⟳ 刷新
+                  </button>
+                </>
+              )}
             </div>
           ))}
 
@@ -206,7 +213,7 @@ export default function PreviewPane({
               />
             </aside>
 
-            {/* 编辑器 + 运行日志(可折叠) */}
+            {/* 编辑器(沙箱运行入口已隐藏,目录树 + Monaco 编辑保存仍完整可用) */}
             <div className="flex h-full min-w-0 flex-1 flex-col">
               {currentFile ? (
                 <div className="min-h-0 flex-1">
@@ -216,25 +223,6 @@ export default function PreviewPane({
                 <div className="flex flex-1 flex-col items-center justify-center gap-2 text-slate-500">
                   <span className="text-2xl">🗂</span>
                   <p className="text-xs">暂无文件,点击左侧「＋」新建</p>
-                </div>
-              )}
-              <div className="flex flex-none items-center border-t border-slate-800 px-3 py-1">
-                <button
-                  onClick={() => setShowLog((v) => !v)}
-                  className="text-xs text-slate-400 hover:text-white"
-                  title={showLog ? "收起日志" : "展开日志"}
-                >
-                  {showLog ? "▾ 收起日志" : "▸ 运行日志"}
-                </button>
-                {url && (
-                  <span className="ml-3 truncate font-mono text-[10px] text-emerald-500/80" title={url}>
-                    ● 沙箱运行中
-                  </span>
-                )}
-              </div>
-              {showLog && (
-                <div className="h-48 flex-none">
-                  <RunLog files={files} />
                 </div>
               )}
             </div>

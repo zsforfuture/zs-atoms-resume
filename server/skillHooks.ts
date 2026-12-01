@@ -1,6 +1,7 @@
 import type { AgentRole, AgentSkillMap } from "@/lib/types";
 import { DEFAULT_AGENT_SKILLS, SKILL_REGISTRY } from "@/lib/skills";
 import { getSetting } from "./repo";
+import { productNameFromPrd } from "./agents/engine/intent";
 import type { ExecutorContext, StepResult } from "./agents/machine/types";
 
 /**
@@ -14,7 +15,7 @@ interface SkillEffect {
   files?: { path: string; content: string }[];
 }
 
-type SkillCtx = Pick<ExecutorContext, "spec" | "files">;
+type SkillCtx = Pick<ExecutorContext, "spec" | "files" | "artifacts">;
 
 /** 安全扫描规则(字符串拼接规避安全静态扫描对关键词的误报) */
 const DANGER_PATTERNS: { re: RegExp; label: string }[] = [
@@ -24,16 +25,16 @@ const DANGER_PATTERNS: { re: RegExp; label: string }[] = [
 ];
 
 function appSpecToReadme(ctx: SkillCtx): string {
-  const { appName, tagline, features, accentName } = ctx.spec;
+  const { accentName } = ctx.spec;
+  const prd = ctx.artifacts.filter((artifact) => artifact.type === "prd" && !artifact.superseded).at(-1);
+  const appName = productNameFromPrd(prd?.content) ?? ctx.spec.appName;
+  const featureSection = prd?.content.split(/^##\s+/m).find((section) => /^(?:核心功能|功能需求)/.test(section));
+  const requirements = featureSection
+    ? `## ${featureSection.trim()}`
+    : `## 原始需求\n\n${ctx.spec.prompt}`;
   return `# ${appName}
 
-${tagline}
-
-> 本应用由 Atoms Demo 多智能体团队生成,并由「文档生成」Skill 自动补充本文档。
-
-## 功能特性
-
-${features.map((f) => `- ${f}`).join("\n")}
+${requirements}
 
 ## 快速上手
 
@@ -74,7 +75,7 @@ const HOOKS: Partial<Record<string, (ctx: SkillCtx) => SkillEffect>> = {
 
   /** engineer:文档生成 —— 交付文件集中自动补 README */
   docs: (ctx) => ({
-    files: ctx.files?.length ? [{ path: "README.md", content: appSpecToReadme(ctx) }] : [],
+    files: [{ path: "README.md", content: appSpecToReadme(ctx) }],
   }),
 
   /** qa:安全扫描 —— 质检报告追加风险扫描 */
@@ -105,7 +106,12 @@ export function getAgentSkills(role: AgentRole): string[] {
 }
 
 /** 应用 Agent 已装 Skill 到本步结果;返回生效的 Skill 名列表 */
-export function applySkillEffects(role: AgentRole, result: StepResult, ctx: ExecutorContext): { result: StepResult; applied: string[] } {
+export function applySkillEffects(
+  role: AgentRole,
+  result: StepResult,
+  ctx: ExecutorContext,
+  beforeApply?: (skillId: string) => void
+): { result: StepResult; applied: string[] } {
   const installed = getAgentSkills(role);
   const applied: string[] = [];
   let next = result;
@@ -114,6 +120,7 @@ export function applySkillEffects(role: AgentRole, result: StepResult, ctx: Exec
     const hook = HOOKS[skillId];
     if (!hook) continue;
     const meta = SKILL_REGISTRY[role]?.find((s) => s.id === skillId);
+    beforeApply?.(skillId);
     const effect = hook(ctx);
     if (effect.section && next.artifact) {
       next = { ...next, artifact: { ...next.artifact, content: next.artifact.content + effect.section } };

@@ -1,78 +1,201 @@
+import * as Babel from "@babel/standalone";
 import { generateCode } from "../engine";
 import { scaffold } from "../engine/templates/scaffold";
-import { getActiveLlm } from "../../llm/client";
-import { callLlmStream, ExecError, extractJson } from "./helpers";
+import { productNameFromPrd } from "../engine/intent";
+import { getActiveLlm, LlmEmptyResponseError } from "../../llm/client";
+import { callLlmStream, ExecError, extractJson, requirementContext, thinkPhase, withThinking } from "./helpers";
+import { RunTerminationError } from "../machine/runControl";
+import {
+  formatRunHandoff,
+  latestActiveArtifact,
+  mergeContextMeta,
+  selectDocument,
+  selectFileContext,
+} from "../context";
 import { extractComponentPlan } from "./architect";
 import type { Executor, ExecutorContext } from "../machine/types";
 
 type CodeFile = { path: string; content: string };
 
-/** 仅接受 src/ 下组件源码(工程壳由 scaffold 保底,禁止 LLM 越权改写构建配置) */
+/** 模板串内统一换行符(避免嵌套模板内的 \n 转义混乱) */
+const NEWLINE = "\n";
+
+/** 仅接受 src/ 下组件源码(工程壳由 scaffold 保底,禁止 LLM 越权改写构建配置与项目空间存储助手) */
 function sanitizeComponents(files: CodeFile[]): CodeFile[] {
-  return files.filter((f) => /^src\/[\w./-]+\.(tsx|ts)$/.test(f.path) && f.path !== "src/main.tsx");
+  return files.filter(
+    (f) => /^src\/[\w./-]+\.(tsx|ts)$/.test(f.path) && f.path !== "src/main.tsx" && f.path !== "src/storage.ts"
+  );
 }
 
-/** 组件集 = 基准组件 + LLM 补丁(同名覆盖/新增);随后 scaffold 统一重组工程壳与 preview.html */
+/**
+ * 解析逐文件代码块。推理模型对「长代码 + JSON 转义」容易把 max_tokens 全耗在 reasoning_content,
+ * 因此主契约改为 --- FILE: path --- + fenced code;JSON 仅作旧响应兼容。
+ */
+function parseCodeFiles(raw: string, expectedPaths: string[]): CodeFile[] {
+  const marker = /(?:^|\n)\s*(?:={3,}|-{3,})?\s*FILE:\s*`?(src\/[\w./-]+\.(?:tsx|ts))`?\s*(?:={3,}|-{3,})?\s*(?=\n|$)/gi;
+  const matches = [...raw.matchAll(marker)];
+  if (matches.length) {
+    return matches.map((match, index) => {
+      const start = (match.index ?? 0) + match[0].length;
+      const end = index + 1 < matches.length ? matches[index + 1].index ?? raw.length : raw.length;
+      const content = raw
+        .slice(start, end)
+        .replace(/^\s*```(?:tsx|ts|typescript)?[^\n]*\n/i, "")
+        .replace(/\n```\s*$/, "")
+        .trim();
+      return { path: match[1], content };
+    });
+  }
+
+  // 兼容旧 JSON 文件集响应
+  const parsed = extractJson(raw) as { files?: CodeFile[] } | null;
+  if (parsed?.files?.length) return parsed.files;
+
+  // 模型省略 FILE 标记时,仅在文件数量可确定映射的情况下接受裸代码块
+  const fences = [...raw.matchAll(/```(?:tsx|ts|typescript)?[^\n]*\n([\s\S]*?)```/gi)].map((match) => match[1].trim());
+  if (fences.length > 1 && fences.length === expectedPaths.length) {
+    return fences.map((content, index) => ({ path: expectedPaths[index], content }));
+  }
+  if (fences.length === 1 && expectedPaths.length === 1) {
+    return [{ path: expectedPaths[0], content: fences[0] }];
+  }
+  if (fences.length === 1 && fences[0].includes("export default function App")) {
+    return [{ path: "src/App.tsx", content: fences[0] }];
+  }
+  return [];
+}
+
+/** 首次组件集 = LLM 完整文件集;迭代组件集 = 现有工程 + LLM 补丁;随后 scaffold 统一重组工程壳与 preview.html */
 function assembleWithLlmPatch(ctx: ExecutorContext, base: CodeFile[], patch: CodeFile[]): CodeFile[] {
-  const components = new Map(sanitizeComponents(base).map((f) => [f.path, f]));
+  // 首次构建完全采用 LLM 文件集,避免内置兜底应用的无关组件混入;仅真实迭代保留并补丁旧文件
+  const components = new Map(sanitizeComponents(ctx.files.length ? base : []).map((f) => [f.path, f]));
   for (const f of sanitizeComponents(patch)) components.set(f.path, f);
   const merged = [...components.values()];
   const app = merged.find((f) => f.path === "src/App.tsx");
   if (!app || !app.content.includes("export default function App")) {
     throw new ExecError("LLM 代码未通过结构校验(缺少 src/App.tsx 根组件导出)");
   }
-  return scaffold(ctx.spec, merged);
+  const productName = productNameFromPrd(latestActiveArtifact(ctx.artifacts, "prd")?.content);
+  return scaffold(productName ? { ...ctx.spec, appName: productName } : ctx.spec, merged);
 }
 
-/** LLM 生成/修复组件代码,统一 JSON 文件集契约;结构问题抛 ExecError 交状态机重试 */
-async function llmCode(ctx: ExecutorContext, base: CodeFile[]): Promise<CodeFile[]> {
-  const { spec, feedback } = ctx;
-  const arch = ctx.artifacts.filter((a) => a.type === "architecture" && !a.superseded).at(-1)?.content ?? "";
-  const plan = extractComponentPlan(arch);
-  const manifest = (plan.length ? plan : sanitizeComponents(base).map((f) => f.path)).join("\n");
-  const current = feedback
-    ? `\n\n当前组件代码(供参考修改):\n${sanitizeComponents(base)
-        .map((f) => `// ---- ${f.path} ----\n${f.content}`)
-        .join("\n\n")
-        .slice(0, 6000)}`
-    : "";
+const THINK_SYSTEM =
+  "你是资深前端工程师。这是内部思考阶段:基于 PRD/技术方案/历史对话与本轮指令,规划每个组件文件的实现要点(状态管理、localStorage 键、事件流、边界情况),以及上一轮代码(如有)需要修改哪些文件与函数。只输出思考本身,400 字以内,不要输出代码。";
 
-  const raw = await callLlmStream(
-    ctx.run.id,
-    [
-      {
-        role: "system",
-        content:
-          '你是资深前端工程师。输出严格 JSON:{"files":[{"path":"src/App.tsx","content":"..."}]},只包含 src/ 下组件源码(App.tsx、components/*.tsx、types.ts)。硬性约定:React 18 + TSX;组件一律默认导出;只允许依赖 react 与相对路径组件;样式用 Tailwind 静态类名(禁止动态拼接),主题色用 var(--accent);数据用 localStorage 持久化;代码完整可编译,不使用 dangerouslySetInnerHTML。',
-      },
-      {
-        role: "user",
-        content: `应用:${spec.appName}(${spec.tagline})\n主色:${spec.accentName} ${spec.accent}\n需求:${spec.prompt}\n核心功能:\n${spec.features.map((f) => `- ${f}`).join("\n")}\n\n文件清单(需全部覆盖):\n${manifest}${feedback ? `\n\n修改意见:${feedback}` : ""}${current}`,
-      },
-    ],
-    {
-      maxTokens: 8000,
-      timeoutMs: 90_000,
-      // JSON 文件集不过正文通道(避免与最终 src/App.tsx 产物混淆),仅透传思考
-      onThinking: (d) => ctx.stream.thinking(d),
+const CODE_SYSTEM = `你是资深前端工程师。基于需求与技术方案(含你的内部思考)生成完整组件源码,不要输出 JSON。每个文件严格使用以下格式(路径行单独一行,后接代码块):
+--- FILE: src/App.tsx ---
+\`\`\`tsx
+// 完整代码
+\`\`\`
+每次调用只生成用户指定的「本次目标文件」,禁止同时输出其他文件;只允许 src/ 下组件源码(App.tsx、components/*.tsx、types.ts 以及架构明确要求的其他 src/*.ts)。硬性约定:React 18 + TSX;组件文件默认导出,纯 TS 模块按架构导出命名接口;只允许依赖 react 与相对路径组件;样式用 Tailwind 静态类名(禁止动态拼接),主题色用 var(--accent);数据用 localStorage 持久化,且所有存储键必须通过 storageKey() 生成(从 ./storage 或 ../storage 导入,如 localStorage.setItem(storageKey("items"), ...)),严禁写死全局 key——不同项目共享浏览器存储,必须按项目空间隔离;代码完整可编译,不使用 dangerouslySetInnerHTML。完整文件集共同覆盖 PRD 的全部 P0 功能,当前文件只承担架构分配给它的职责,不得在单个文件中重复实现其他模块;App.tsx 只负责组合模块与轻量交互,复杂规则放入对应引擎或 Hook。界面文案与应用主题一致。内部推理只快速确定本文件接口与关键逻辑,不要推演或预写其他文件,随即直接输出当前文件的完整代码块。`;
+
+/** LLM 生成/修复组件代码,统一逐文件代码块契约;结构问题抛 ExecError 交状态机重试 */
+async function llmCode(ctx: ExecutorContext, base: CodeFile[], thinking: string): Promise<CodeFile[]> {
+  const { spec, feedback } = ctx;
+  const architecture = latestActiveArtifact(ctx.artifacts, "architecture");
+  const architectureSelection = selectDocument(architecture, 6000);
+  const prd = selectDocument(latestActiveArtifact(ctx.artifacts, "prd"), 5000);
+  const plan = extractComponentPlan(architecture?.content ?? "");
+  const manifest = (plan.length ? plan : sanitizeComponents(base).map((f) => f.path)).join("\n");
+  // 首次构建的 base 只是无 LLM 时的兜底模板,不能当作需求上下文注入;否则会上万 token 的无关代码,
+  // 既干扰模型按 PRD 实现,也容易让推理模型在正文之前耗尽 max_tokens。仅迭代/修复时注入真实工程文件。
+  const existingFiles = ctx.files.length ? sanitizeComponents(base) : [];
+  const changeRequest = [feedback, spec.instruction].filter(Boolean).join("\n");
+  const fileSelection = selectFileContext({
+    files: existingFiles,
+    priorityPaths: ["src/App.tsx", ...plan],
+    feedback: changeRequest || null,
+    maxTokens: 8_000,
+  });
+  ctx.stream.context(mergeContextMeta(architectureSelection.meta, fileSelection.meta));
+
+  const featureLines = spec.features.map((f) => `- ${f}`).join(NEWLINE);
+  const userParts = [
+    requirementContext(ctx),
+    `应用:${spec.appName}(${spec.tagline})`,
+    `主色:${spec.accentName} ${spec.accent}`,
+    `项目空间:${spec.workspace ?? "shared"}(工程已内置 src/storage.ts,导出 storageKey(name) 与 WORKSPACE;所有 localStorage 键必须经 storageKey() 生成)`,
+    prd.text ? `需求文档(以 PRD 为准):${NEWLINE}${prd.text}` : `核心功能(规则引擎参考):${NEWLINE}${featureLines}`,
+    `最新生效架构:${NEWLINE}${architectureSelection.text}`,
+    `文件清单(需全部覆盖):${NEWLINE}${manifest}`,
+    changeRequest ? `修改意见:${changeRequest}` : "",
+    existingFiles.length
+      ? `按完整文件选择的当前组件代码(增量修改基底,无对应文件则由你新建):${NEWLINE}${fileSelection.text}`
+      : "首次构建:直接依据 PRD 与架构创建全部组件,不要参考或复述任何内置模板代码。",
+    formatRunHandoff(ctx.run),
+    withThinking(`${NEWLINE}${NEWLINE}===== 你的内部思考(参考,请勿原文照搬) =====${NEWLINE}`, thinking),
+  ].filter(Boolean);
+  const plannedTargets = [...new Set([...plan, ...existingFiles.map((file) => file.path)])];
+  const allTargets = plannedTargets.length ? plannedTargets : sanitizeComponents(base).map((file) => file.path);
+  const feedbackTargets = changeRequest ? allTargets.filter((target) => changeRequest.includes(target)) : [];
+  const targets = feedbackTargets.length ? feedbackTargets : allTargets;
+  const patches: CodeFile[] = [];
+  for (const target of targets) {
+    const currentTarget = existingFiles.find((candidate) => candidate.path === target);
+    let file: CodeFile | null = null;
+    // 空响应、结构不完整或语法截断都只重试当前文件;QA 指明文件时也只修复对应文件
+    for (const maxTokens of [12_000, 16_000]) {
+      try {
+        ctx.stream.phase("generating");
+        const raw = await callLlmStream(
+          ctx.run.id,
+          [
+            { role: "system", content: CODE_SYSTEM },
+            {
+              role: "user",
+              content: [
+                ...userParts,
+                `本次目标文件:${target}`,
+                currentTarget
+                  ? `当前目标文件完整内容(必须在此基础上修改,不得因共享上下文截断而猜测其接口):${NEWLINE}${currentTarget.content}`
+                  : "当前目标文件尚不存在,按架构与其他模块的导出契约新建。",
+                `只生成 ${target} 的完整内容,确保与文件清单中的其他模块接口一致;禁止输出第二个文件。`,
+              ].join(`${NEWLINE}${NEWLINE}`),
+            },
+          ],
+          {
+            maxTokens,
+            timeoutMs: 90_000,
+            totalTimeoutMs: 180_000,
+            // 原始代码不过正文通道(避免与最终 src/App.tsx 产物混淆),仅透传思考
+            onThinking: (d) => ctx.stream.thinking(d),
+          }
+        );
+        ctx.stream.phase("validating");
+        const parsed = parseCodeFiles(raw.content, [target]);
+        const candidate = parsed.length === 1 ? parsed[0] : null;
+        if (!candidate || candidate.path !== target || !candidate.content.trim()) {
+          throw new ExecError(`LLM 代码输出未通过结构校验(目标 ${target},FILE 标记或代码块缺失/为空)`);
+        }
+        try {
+          Babel.transform(candidate.content, { filename: target, presets: ["react", "typescript"] });
+        } catch (err) {
+          const message = err instanceof Error ? err.message.split("\n")[0] : String(err);
+          throw new ExecError(`LLM 代码输出未通过 TSX 语法校验(目标 ${target}):${message}`);
+        }
+        file = candidate;
+        break;
+      } catch (err) {
+        const retryable = err instanceof LlmEmptyResponseError || err instanceof ExecError;
+        if (!retryable || maxTokens === 16_000) throw err;
+      }
     }
-  );
-  const parsed = extractJson(raw.content) as { files?: CodeFile[] } | null;
-  if (!parsed?.files?.length || !parsed.files.every((f) => f.path && typeof f.content === "string" && f.content.trim())) {
-    throw new ExecError("LLM 代码输出未通过结构校验(JSON 文件清单缺失或为空)");
+    if (!file) throw new ExecError(`LLM 代码输出为空(目标 ${target})`);
+    patches.push(file);
   }
-  return parsed.files;
+  return patches;
 }
 
 /**
- * 工程师:LLM 生成组件代码(首轮与返工统一走 LLM),工程壳由 scaffold 确定性组装。
- * - LLM 结构校验失败 → 状态机自纠重试;调用失败/无 Key → 确定性模板降级
+ * 工程师:先思考实现方案,再 LLM 生成组件代码(首轮与返工统一走 LLM),工程壳由 scaffold 确定性组装。
+ * - 迭代场景以现有工程文件为增量基底(而不是重新生成模板),保证第二轮改动不丢上一轮成果
+ * - LLM 结构校验/调用失败 → 状态机自纠重试;仅无 Key 时使用确定性模板
  * - 无论哪条路径,产物都经 scaffold 重组,保证 preview.html 与工程源码始终同源
  */
 export const engineerExecutor: Executor = {
   role: "engineer",
   async run(ctx) {
-    const base: CodeFile[] = ctx.feedback
+    const base: CodeFile[] = ctx.files.length
       ? ctx.files.map((f) => ({ path: f.path, content: f.content }))
       : generateCode(ctx.spec);
 
@@ -83,13 +206,14 @@ export const engineerExecutor: Executor = {
     let usedLlm = false;
     if (getActiveLlm()) {
       try {
-        const patch = await llmCode(ctx, base);
+        const thinking = await thinkPhase(ctx, THINK_SYSTEM, requirementContext(ctx), 2400);
+        const patch = await llmCode(ctx, base, thinking);
         files = assembleWithLlmPatch(ctx, base, patch);
         usedLlm = true;
       } catch (err) {
-        if (err instanceof ExecError) throw err;
-        // 调用失败 → 降级:确定性基底
-        files = base;
+        // 已配置 LLM 时不再静默降级模板代码:失败一律交状态机自纠重试 → 回滚 → 终止
+        if (err instanceof ExecError || err instanceof RunTerminationError) throw err;
+        throw new ExecError(`编码 LLM 调用失败:${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -109,7 +233,10 @@ export const engineerExecutor: Executor = {
         title: "src/App.tsx",
         content: code,
       },
-      summary: `编码完成${usedLlm ? "(LLM)" : ""}:${files.length} 个文件共 ${files.reduce((n, f) => n + f.content.split("\n").length, 0)} 行。`,
+      summary: `编码完成${usedLlm ? "(LLM,先思考后落地)" : "(内置引擎)"}:${files.length} 个文件共 ${files.reduce((n, f) => n + f.content.split("\n").length, 0)} 行;组件:${files
+        .filter((f) => f.path.startsWith("src/components/"))
+        .map((f) => f.path.replace("src/components/", ""))
+        .join("、") || "无"}`,
       files,
     };
   },

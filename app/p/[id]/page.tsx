@@ -1,5 +1,15 @@
 import { notFound } from "next/navigation";
-import { getActiveRun, getProject, listAppFiles, listArtifacts, listMessages } from "@/server/repo";
+import {
+  getActiveRun,
+  getProject,
+  latestCheckpoint,
+  listAppFiles,
+  listArtifacts,
+  listLlmCalls,
+  listMessages,
+  listRuns,
+  listRunSteps,
+} from "@/server/repo";
 import { recoverStaleRuns } from "@/server/agents/machine/runner";
 import Workspace from "@/components/Workspace";
 
@@ -9,20 +19,23 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
   const { id } = await params;
   const project = getProject(id);
   if (!project) notFound();
-
-  // 进程中断恢复:残留活跃任务从检查点续跑(或按人工门超时策略推进)
   await recoverStaleRuns(id);
 
-  // node:sqlite 返回 null-prototype 对象,需转换为普通对象才能传给 Client Component
-  const snapshot = JSON.parse(
-    JSON.stringify({
-      project,
-      messages: listMessages(id),
-      artifacts: listArtifacts(id),
-      files: listAppFiles(id),
-      activeRun: getActiveRun(id) ?? null,
-    })
-  );
+  const activeRun = getActiveRun(id) ?? null;
+  const runs = listRuns(id);
+  const selectedRun = activeRun ?? runs[0] ?? null;
+  const snapshot = JSON.parse(JSON.stringify({
+    project: getProject(id),
+    messages: listMessages(id),
+    artifacts: listArtifacts(id),
+    files: listAppFiles(id),
+    activeRun,
+    runs,
+    run: selectedRun,
+    steps: selectedRun ? listRunSteps(selectedRun.id) : [],
+    llmCalls: selectedRun ? listLlmCalls(selectedRun.id) : [],
+    checkpoint: selectedRun ? latestCheckpoint(selectedRun.id) ?? null : null,
+  }));
 
   return (
     <Workspace
@@ -31,6 +44,11 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
       initialArtifacts={snapshot.artifacts}
       initialFiles={snapshot.files}
       initialActiveRun={snapshot.activeRun}
+      initialRun={snapshot.run}
+      initialRuns={snapshot.runs}
+      initialSteps={snapshot.steps}
+      initialLlmCalls={snapshot.llmCalls}
+      initialCheckpoint={snapshot.checkpoint}
     />
   );
 }

@@ -25,8 +25,9 @@ import Stats from "./components/Stats";
 import FilterBar from "./components/FilterBar";
 import TaskList from "./components/TaskList";
 import type { Filter, Task } from "./types";
+import { storageKey } from "./storage";
 
-const STORAGE_KEY = "atoms-todo-v1";
+const STORAGE_KEY = storageKey("todo-v1");
 
 function loadTasks(): Task[] {
   try {

@@ -1,8 +1,12 @@
+import * as Babel from "@babel/standalone";
+import path from "node:path";
+import ts from "typescript";
 import type { AppSpec } from "./intent";
-import { buildSpec } from "./intent";
+import { buildSpec, storagePrefix } from "./intent";
 import { todoTemplate } from "./templates/todo";
 import { notesTemplate } from "./templates/notes";
 import { landingTemplate } from "./templates/landing";
+import { appTemplate } from "./templates/app";
 import { scaffold } from "./templates/scaffold";
 
 export { buildSpec };
@@ -12,6 +16,7 @@ const KIND_LABEL: Record<AppSpec["kind"], string> = {
   todo: "效率工具 / 任务管理",
   notes: "效率工具 / 笔记记录",
   landing: "营销页面 / 品牌落地页",
+  app: "通用应用 / 按需求定制",
 };
 
 /** 规则版 PRD(LLM 未配置或调用失败时的确定性回退) */
@@ -67,7 +72,7 @@ export function makeDesign(spec: AppSpec): string {
 - 空状态:插画 emoji + 引导文案,不出现空白死屏
 
 ## 页面结构
-${spec.kind === "notes" ? "双栏工作台:左侧笔记列表(搜索 + 新建),右侧编辑器(标题 + 正文 + 状态栏)" : spec.kind === "todo" ? "单列聚焦流:品牌头部 → 输入区 → 进度统计 → 筛选器 → 任务列表 → 空状态" : "营销叙事流:导航 → Hero → 特性矩阵 → 数据背书 → 订阅 CTA → 页脚"}
+${spec.kind === "notes" ? "双栏工作台:左侧笔记列表(搜索 + 新建),右侧编辑器(标题 + 正文 + 状态栏)" : spec.kind === "todo" ? "单列聚焦流:品牌头部 → 输入区 → 进度统计 → 筛选器 → 任务列表 → 空状态" : spec.kind === "landing" ? "营销叙事流:导航 → Hero → 特性矩阵 → 数据背书 → 订阅 CTA → 页脚" : "需求画布:品牌头部 → 需求陈述卡片 → 可交互演示清单 → 页脚(通用降级形态,LLM 可用时按真实需求定制)"}
 `;
 }
 
@@ -90,9 +95,11 @@ ${tree}
 ## 数据模型
 \`\`\`ts
 ${spec.kind === "notes" ? `Note { id: string; title: string; body: string; updatedAt: number }
-// 存储键:atoms-notes-v1(数组,按 updatedAt 倒序)` : spec.kind === "todo" ? `Task { id: string; text: string; done: boolean; createdAt: number }
-// 存储键:atoms-todo-v1(数组,新任务置顶)` : `Subscriber { email: string }
-// 存储键:atoms-landing-subs(去重数组)`}
+// 存储键:storageKey("notes-v1") → ${storagePrefix(spec)}:notes-v1(数组,按 updatedAt 倒序)` : spec.kind === "todo" ? `Task { id: string; text: string; done: boolean; createdAt: number }
+// 存储键:storageKey("todo-v1") → ${storagePrefix(spec)}:todo-v1(数组,新任务置顶)` : spec.kind === "landing" ? `Subscriber { email: string }
+// 存储键:storageKey("landing-subs") → ${storagePrefix(spec)}:landing-subs(去重数组)` : `DemoItem { id: string; text: string; done: boolean; createdAt: number }
+// 存储键:storageKey("canvas-v1") → ${storagePrefix(spec)}:canvas-v1(降级演示清单;LLM 可用时按真实需求建模)`}
+// 项目空间:${spec.workspace ?? "shared"}(所有存储键经 src/storage.ts 的 storageKey() 生成,跨项目隔离)
 \`\`\`
 
 ## 关键机制
@@ -104,7 +111,13 @@ ${spec.kind === "notes" ? `Note { id: string; title: string; body: string; updat
 
 export function generateCode(spec: AppSpec): { path: string; content: string }[] {
   const components =
-    spec.kind === "notes" ? notesTemplate(spec) : spec.kind === "landing" ? landingTemplate(spec) : todoTemplate(spec);
+    spec.kind === "notes"
+      ? notesTemplate(spec)
+      : spec.kind === "landing"
+        ? landingTemplate(spec)
+        : spec.kind === "todo"
+          ? todoTemplate(spec)
+          : appTemplate(spec);
   return scaffold(spec, components);
 }
 
@@ -114,6 +127,60 @@ export interface QaCheck {
   detail: string;
 }
 
+/** 在内存文件集上运行真实 TypeScript 项目检查,捕获 Babel 无法发现的跨文件接口漂移。 */
+function typecheckSources(files: { path: string; content: string }[]): string[] {
+  const sources = new Map(
+    files
+      .filter((file) => /^src\/[\w./-]+\.(?:tsx|ts)$/.test(file.path))
+      .map((file) => [path.resolve(file.path), file.content])
+  );
+  if (!sources.size) return [];
+
+  const options: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ES2020,
+    lib: ["lib.es2020.d.ts", "lib.dom.d.ts", "lib.dom.iterable.d.ts"],
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    jsx: ts.JsxEmit.ReactJSX,
+    strict: true,
+    skipLibCheck: true,
+    esModuleInterop: true,
+    resolveJsonModule: true,
+    isolatedModules: true,
+    noEmit: true,
+    types: [],
+  };
+  const host = ts.createCompilerHost(options);
+  const normalize = (fileName: string) => path.resolve(fileName);
+  const fileExists = host.fileExists.bind(host);
+  const directoryExists = host.directoryExists?.bind(host);
+  const readFile = host.readFile.bind(host);
+  const getSourceFile = host.getSourceFile.bind(host);
+  host.fileExists = (fileName) => sources.has(normalize(fileName)) || fileExists(fileName);
+  host.directoryExists = (directoryName) => {
+    const prefix = `${normalize(directoryName)}${path.sep}`;
+    return [...sources.keys()].some((fileName) => fileName.startsWith(prefix)) || directoryExists?.(directoryName) || false;
+  };
+  host.readFile = (fileName) => sources.get(normalize(fileName)) ?? readFile(fileName);
+  host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+    const content = sources.get(normalize(fileName));
+    return content === undefined
+      ? getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile)
+      : ts.createSourceFile(fileName, content, languageVersion, true);
+  };
+
+  const program = ts.createProgram([...sources.keys()], options, host);
+  const diagnostics = ts.getPreEmitDiagnostics(program).filter(
+    (diagnostic) => diagnostic.file && sources.has(normalize(diagnostic.file.fileName))
+  );
+  return diagnostics.slice(0, 20).map((diagnostic) => {
+    const file = diagnostic.file!;
+    const position = file.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
+    const location = `${path.relative(process.cwd(), file.fileName)}:${position.line + 1}:${position.character + 1}`;
+    return `${location} TS${diagnostic.code} ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`;
+  }).concat(diagnostics.length > 20 ? [`另有 ${diagnostics.length - 20} 项类型错误未展开`] : []);
+}
+
 /** QA 结构化检查:供状态机判定 pass/fail(报告文本由 reviewCode 生成) */
 export function runChecks(spec: AppSpec, files: { path: string; content: string }[]): QaCheck[] {
   const pkg = files.find((f) => f.path === "package.json")?.content ?? "";
@@ -121,21 +188,45 @@ export function runChecks(spec: AppSpec, files: { path: string; content: string 
   const appTsx = files.find((f) => f.path === "src/App.tsx")?.content ?? "";
   const allContent = files.map((f) => f.content).join("\n");
   const componentCount = files.filter((f) => f.path.startsWith("src/components/") && f.path.endsWith(".tsx")).length;
+  let sourceError = "";
+  for (const file of files.filter((f) => /^src\/[\w./-]+\.(?:tsx|ts)$/.test(f.path))) {
+    try {
+      Babel.transform(file.content, { filename: file.path, presets: ["react", "typescript"] });
+    } catch (err) {
+      const message = err instanceof Error ? err.message.split("\n")[0] : String(err);
+      sourceError = `${file.path}:${message}`;
+      break;
+    }
+  }
+  const previewReady = preview.includes("Babel.transform") && preview.includes("react@18") && preview.includes("transform-modules-commonjs");
+  const typeErrors = sourceError ? ["先修复 TSX 语法错误再执行类型检查"] : typecheckSources(files);
   return [
     { name: "工程配置完整", ok: pkg.includes('"dev"') && files.some((f) => f.path === "vite.config.ts"), detail: "package.json 含 dev 脚本与 Vite 配置" },
     { name: "入口组件存在", ok: appTsx.includes("export default function App"), detail: "src/App.tsx 导出根组件" },
     { name: "组件化拆分", ok: componentCount >= 3, detail: `src/components/ 下共 ${componentCount} 个组件` },
-    { name: "即时预览可用", ok: preview.includes("Babel.transform") && preview.includes("react@18"), detail: "preview.html 内联 TSX + CDN 编译" },
-    { name: "类型安全", ok: files.some((f) => f.path === "src/types.ts") || spec.kind === "landing", detail: "共享类型定义或纯展示页" },
+    {
+      name: "即时预览可用",
+      ok: previewReady && !sourceError,
+      detail: sourceError ? `TSX 编译失败:${sourceError}` : "preview.html 分模块 TSX + CDN 编译",
+    },
+    {
+      name: "类型安全",
+      ok: typeErrors.length === 0,
+      detail: typeErrors.length ? `TypeScript 跨文件检查失败:${typeErrors.join("；")}` : "TypeScript 跨文件类型与模块接口检查通过",
+    },
     { name: "数据持久化", ok: allContent.includes("localStorage"), detail: "使用 localStorage 保存用户数据" },
+    {
+      name: "项目空间隔离",
+      ok: preview.includes("__ATOMS_WORKSPACE__") && files.some((f) => f.path === "src/storage.ts"),
+      detail: `工作区 ${spec.workspace ?? "shared"},存储键经 storageKey() 按项目命名空间隔离`,
+    },
     { name: "XSS 防护", ok: !allContent.includes("dangerouslySetInnerHTML"), detail: "声明式渲染,未使用危险 HTML 注入" },
     { name: "主题令牌统一", ok: allContent.includes("var(--accent)"), detail: `品牌色 ${spec.accent}(${spec.accentName}) 经 CSS 变量贯穿` },
   ];
 }
 
 /** QA:对生成产物执行真实的静态检查并输出报告 */
-export function reviewCode(spec: AppSpec, files: { path: string; content: string }[]): string {
-  const checks = runChecks(spec, files);
+export function reviewCode(spec: AppSpec, files: { path: string; content: string }[], checks = runChecks(spec, files)): string {
   const passed = checks.filter((c) => c.ok).length;
   return `# 质量检查报告:${spec.appName}
 

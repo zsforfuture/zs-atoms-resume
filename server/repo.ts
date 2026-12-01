@@ -11,8 +11,20 @@ import type {
   ProjectStatus,
   Run,
   RunStatus,
+  RunStepRecord,
+  RunStepStatus,
+  LlmCallRecord,
+  LlmCallStatus,
+  RunBudgetPolicy,
+  AgentRole,
+  MachineState,
+  TokenUsage,
+  UsageSource,
   TaskGroup,
 } from "@/lib/types";
+import { defaultRunBudgetPolicy } from "@/lib/types";
+import { buildHandoffPacket } from "./agents/context";
+import { removeWorkspace, removeWorkspaceFile, syncWorkspace, writeWorkspaceFile } from "./workspace";
 
 /** Repository 层:隔离 SQL,未来可平迁 Postgres 而不影响业务代码 */
 
@@ -26,6 +38,8 @@ export function createProject(prompt: string, engine: "builtin" | "llm", groupId
     `INSERT INTO projects (id, name, prompt, slug, status, engine, group_id, created_at, updated_at)
      VALUES (?, ?, ?, ?, 'building', ?, ?, ?, ?)`
   ).run(id, name, prompt, slug, engine, groupId, ts, ts);
+  // 每个项目创建即拥有独立项目空间(工作区目录),后续产物镜像到该目录
+  syncWorkspace(slug, []);
   return getProject(id)!;
 }
 
@@ -100,14 +114,39 @@ export function latestMessageRowid(projectId: string): number {
 
 // ---------- 状态机:runs / checkpoints ----------
 
-export function createRun(projectId: string, inputMessageId: string | null, plan: string | null = null): Run {
+export function createRun(
+  projectId: string,
+  inputMessageId: string | null,
+  plan: string | null = null,
+  opts: { policy?: RunBudgetPolicy; autoConfirm?: boolean } = {}
+): Run {
   const db = getDb();
   const id = uid();
   const ts = now();
+  const policy = opts.policy ?? defaultRunBudgetPolicy();
+  const runNo =
+    ((db.prepare(`SELECT COALESCE(MAX(run_no), 0) AS n FROM runs WHERE project_id = ?`).get(projectId) as { n: number })
+      ?.n ?? 0) + 1;
   db.prepare(
-    `INSERT INTO runs (id, project_id, state, attempt, rollback_count, fix_count, input_message_id, plan, status, created_at, updated_at)
-     VALUES (?, ?, 'idle', 0, 0, 0, ?, ?, 'active', ?, ?)`
-  ).run(id, projectId, inputMessageId, plan, ts, ts);
+    `INSERT INTO runs (
+      id, project_id, run_no, state, attempt, rollback_count, fix_count, input_message_id, plan, status,
+      policy_json, auto_confirm, step_count, llm_call_count, tool_call_count,
+      input_tokens, output_tokens, reasoning_tokens, total_tokens, usage_source,
+      remaining_runtime_ms, deadline_at, resume_count, created_at, updated_at
+    ) VALUES (?, ?, ?, 'idle', 0, 0, 0, ?, ?, 'active', ?, ?, 0, 0, 0, 0, 0, 0, 0, 'unavailable', ?, ?, 0, ?, ?)`
+  ).run(
+    id,
+    projectId,
+    runNo,
+    inputMessageId,
+    plan,
+    JSON.stringify(policy),
+    opts.autoConfirm ? 1 : 0,
+    policy.maxRuntimeMs,
+    new Date(Date.now() + policy.maxRuntimeMs).toISOString(),
+    ts,
+    ts
+  );
   return getRun(id)!;
 }
 
@@ -129,12 +168,7 @@ export function listRuns(projectId: string): Run[] {
 
 export function updateRun(
   id: string,
-  patch: Partial<
-    Pick<
-      Run,
-      "state" | "attempt" | "rollback_count" | "fix_count" | "plan" | "gate" | "gate_at" | "status" | "input_message_id"
-    >
-  >
+  patch: Partial<Omit<Run, "id" | "project_id" | "created_at" | "updated_at">>
 ): Run | undefined {
   const fields = Object.keys(patch);
   if (!fields.length) return getRun(id);
@@ -145,12 +179,418 @@ export function updateRun(
   return getRun(id);
 }
 
+export function listActiveRuns(): Run[] {
+  return getDb().prepare(`SELECT * FROM runs WHERE status = 'active' ORDER BY created_at ASC`).all() as unknown as Run[];
+}
+
+export function getRunStep(stepKey: string): RunStepRecord | undefined {
+  return getDb().prepare(`SELECT * FROM run_steps WHERE step_key = ?`).get(stepKey) as RunStepRecord | undefined;
+}
+
+export function listRunSteps(runId: string): RunStepRecord[] {
+  return getDb()
+    .prepare(`SELECT * FROM run_steps WHERE run_id = ? ORDER BY started_at ASC, rowid ASC`)
+    .all(runId) as unknown as RunStepRecord[];
+}
+
+export function startRunStep(run: Run, role: AgentRole): RunStepRecord {
+  const db = getDb();
+  const stepKey = `${run.id}:${run.state}:${run.attempt}`;
+  const existing = getRunStep(stepKey);
+  if (existing) {
+    if (existing.status === "done") throw new Error("步骤已提交,拒绝重复执行");
+    db.prepare(`UPDATE run_steps SET status = 'running', error = NULL, ended_at = NULL WHERE step_key = ?`).run(stepKey);
+    return getRunStep(stepKey)!;
+  }
+  const id = uid();
+  const ts = now();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `INSERT INTO run_steps (id, run_id, step_key, state, role, attempt, status, started_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'running', ?)`
+    ).run(id, run.id, stepKey, run.state, role, run.attempt, ts);
+    db.prepare(`UPDATE runs SET step_count = COALESCE(step_count, 0) + 1, updated_at = ? WHERE id = ?`).run(ts, run.id);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return getRunStep(stepKey)!;
+}
+
+export function updateRunStep(
+  stepKey: string,
+  patch: Partial<Omit<RunStepRecord, "id" | "run_id" | "step_key" | "started_at">>
+): RunStepRecord | undefined {
+  const fields = Object.keys(patch);
+  if (!fields.length) return getRunStep(stepKey);
+  const sets = fields.map((f) => `${f} = ?`).join(", ");
+  getDb()
+    .prepare(`UPDATE run_steps SET ${sets} WHERE step_key = ?`)
+    .run(...(fields.map((f) => (patch as Record<string, unknown>)[f]) as (string | number | null)[]), stepKey);
+  return getRunStep(stepKey);
+}
+
+export function incrementToolCall(runId: string, stepKey: string): void {
+  const db = getDb();
+  const ts = now();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(`UPDATE runs SET tool_call_count = COALESCE(tool_call_count, 0) + 1, updated_at = ? WHERE id = ?`).run(ts, runId);
+    db.prepare(`UPDATE run_steps SET tool_call_count = tool_call_count + 1 WHERE step_key = ?`).run(stepKey);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+export function startLlmCall(input: {
+  runId: string;
+  stepKey: string;
+  provider: string;
+  model: string;
+  reservedTokens: number;
+}): LlmCallRecord {
+  const db = getDb();
+  const id = uid();
+  const ts = now();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `INSERT INTO llm_calls (id, run_id, step_key, provider, model, status, reserved_tokens, started_at)
+       VALUES (?, ?, ?, ?, ?, 'running', ?, ?)`
+    ).run(id, input.runId, input.stepKey, input.provider, input.model, input.reservedTokens, ts);
+    db.prepare(`UPDATE runs SET llm_call_count = COALESCE(llm_call_count, 0) + 1, updated_at = ? WHERE id = ?`).run(ts, input.runId);
+    db.prepare(
+      `UPDATE run_steps SET llm_call_count = llm_call_count + 1, model = ? WHERE step_key = ?`
+    ).run(input.model, input.stepKey);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return db.prepare(`SELECT * FROM llm_calls WHERE id = ?`).get(id) as unknown as LlmCallRecord;
+}
+
+export function getReservedTokens(runId: string): number {
+  return (
+    (getDb()
+      .prepare(`SELECT COALESCE(SUM(reserved_tokens), 0) AS n FROM llm_calls WHERE run_id = ? AND status = 'running'`)
+      .get(runId) as { n: number })?.n ?? 0
+  );
+}
+
+function usageSourceSql(column: string, source: UsageSource): { sql: string; values: string[] } {
+  return {
+    sql: `CASE
+      WHEN ? = 'unavailable' THEN ${column}
+      WHEN ${column} = 'unavailable' OR ${column} = ? THEN ?
+      ELSE 'mixed' END`,
+    values: [source, source, source],
+  };
+}
+
+export function finishLlmCall(
+  id: string,
+  result: {
+    status: Exclude<LlmCallStatus, "running">;
+    usage: TokenUsage;
+    ttftMs: number | null;
+    latencyMs: number;
+    errorCode?: string | null;
+  }
+): LlmCallRecord | undefined {
+  const db = getDb();
+  const current = db.prepare(`SELECT * FROM llm_calls WHERE id = ?`).get(id) as LlmCallRecord | undefined;
+  if (!current || current.status !== "running") return current;
+  const ts = now();
+  const runSource = usageSourceSql("usage_source", result.usage.source);
+  const stepSource = usageSourceSql("usage_source", result.usage.source);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `UPDATE llm_calls SET status = ?, input_tokens = ?, output_tokens = ?, reasoning_tokens = ?,
+        total_tokens = ?, usage_source = ?, reserved_tokens = 0, ttft_ms = ?, latency_ms = ?, error_code = ?, ended_at = ?
+       WHERE id = ?`
+    ).run(
+      result.status,
+      result.usage.input,
+      result.usage.output,
+      result.usage.reasoning,
+      result.usage.total,
+      result.usage.source,
+      result.ttftMs,
+      result.latencyMs,
+      result.errorCode ?? null,
+      ts,
+      id
+    );
+    db.prepare(
+      `UPDATE runs SET input_tokens = COALESCE(input_tokens, 0) + ?, output_tokens = COALESCE(output_tokens, 0) + ?,
+        reasoning_tokens = COALESCE(reasoning_tokens, 0) + ?, total_tokens = COALESCE(total_tokens, 0) + ?,
+        usage_source = ${runSource.sql}, updated_at = ? WHERE id = ?`
+    ).run(
+      result.usage.input,
+      result.usage.output,
+      result.usage.reasoning,
+      result.usage.total,
+      ...runSource.values,
+      ts,
+      current.run_id
+    );
+    db.prepare(
+      `UPDATE run_steps SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
+        reasoning_tokens = reasoning_tokens + ?, total_tokens = total_tokens + ?,
+        usage_source = ${stepSource.sql}, model = ? WHERE step_key = ?`
+    ).run(
+      result.usage.input,
+      result.usage.output,
+      result.usage.reasoning,
+      result.usage.total,
+      ...stepSource.values,
+      current.model,
+      current.step_key
+    );
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return db.prepare(`SELECT * FROM llm_calls WHERE id = ?`).get(id) as LlmCallRecord | undefined;
+}
+
+export function listLlmCalls(runId: string): LlmCallRecord[] {
+  return getDb()
+    .prepare(`SELECT * FROM llm_calls WHERE run_id = ? ORDER BY started_at ASC, rowid ASC`)
+    .all(runId) as unknown as LlmCallRecord[];
+}
+
+/** 进程恢复时保守结算未完成请求:预留额度全部计入估算消耗,避免重启绕过 Token 预算 */
+export function markInterruptedLlmCalls(): number {
+  const db = getDb();
+  const rows = db.prepare(`SELECT * FROM llm_calls WHERE status = 'running'`).all() as unknown as LlmCallRecord[];
+  if (!rows.length) return 0;
+  const ts = now();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const row of rows) {
+      const latency = Math.max(0, Date.now() - Date.parse(row.started_at));
+      db.prepare(
+        `UPDATE llm_calls SET status = 'interrupted', output_tokens = ?, total_tokens = ?, usage_source = 'estimated',
+          reserved_tokens = 0, latency_ms = ?, error_code = 'outcome_unknown', ended_at = ? WHERE id = ?`
+      ).run(row.reserved_tokens, row.reserved_tokens, latency, ts, row.id);
+      db.prepare(
+        `UPDATE runs SET output_tokens = COALESCE(output_tokens, 0) + ?, total_tokens = COALESCE(total_tokens, 0) + ?,
+          usage_source = CASE WHEN usage_source = 'provider' THEN 'mixed' ELSE 'estimated' END, updated_at = ? WHERE id = ?`
+      ).run(row.reserved_tokens, row.reserved_tokens, ts, row.run_id);
+      db.prepare(
+        `UPDATE run_steps SET status = 'interrupted', output_tokens = output_tokens + ?, total_tokens = total_tokens + ?,
+          usage_source = CASE WHEN usage_source = 'provider' THEN 'mixed' ELSE 'estimated' END,
+          error = 'outcome_unknown', ended_at = ?, latency_ms = ? WHERE step_key = ?`
+      ).run(row.reserved_tokens, row.reserved_tokens, ts, latency, row.step_key);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return rows.length;
+}
+
+export interface CommitStepSuccessInput {
+  runId: string;
+  stepKey: string;
+  role: AgentRole;
+  artifact?: { type: ArtifactType; title: string; content: string };
+  /** 工程师返回完整文件集;提交时替换,确保删除操作也可恢复 */
+  files?: { path: string; content: string }[];
+  messages: { role: Message["role"]; content: string; agentRole?: string | null }[];
+  thinking: string;
+  thinkingTruncated: boolean;
+  contextJson: string | null;
+  pendingIssues?: string[];
+  checkpointState?: MachineState;
+  next: {
+    state: MachineState;
+    status?: RunStatus;
+    gate?: Run["gate"];
+    feedback?: string | null;
+    fixCount?: number;
+    projectStatus?: ProjectStatus;
+    pauseClock?: boolean;
+    terminationCode?: Run["termination_code"];
+    terminationDetail?: string | null;
+  };
+}
+
+export interface CommittedStep {
+  run: Run;
+  step: RunStepRecord;
+  artifact?: Artifact;
+  files: AppFile[];
+  messages: Message[];
+  checkpoint?: Checkpoint;
+}
+
+/** 单事务提交成功步骤;任何失败都不会留下空 Artifact、部分文件或提前迁移的状态 */
+export function commitStepSuccess(input: CommitStepSuccessInput): CommittedStep {
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  let artifact: Artifact | undefined;
+  let messages: Message[] = [];
+  let checkpoint: Checkpoint | undefined;
+  try {
+    const current = getRun(input.runId);
+    const currentStep = getRunStep(input.stepKey);
+    if (!current || current.status !== "active") throw new Error("运行已终止,拒绝提交迟到结果");
+    if (!currentStep || currentStep.status !== "running") throw new Error("步骤不在可提交状态,拒绝重复提交");
+    const project = getProject(current.project_id);
+    if (!project) throw new Error("项目不存在");
+
+    if (input.artifact) {
+      const row = createArtifactVersion(
+        current.project_id,
+        input.role,
+        input.artifact.type,
+        input.artifact.title,
+        current.id
+      );
+      appendArtifactContent(row.id, input.artifact.content);
+      artifact = { ...row, content: input.artifact.content };
+    }
+
+    if (input.files) {
+      const paths = input.files.map((file) => file.path);
+      if (paths.length) {
+        db.prepare(
+          `DELETE FROM app_files WHERE project_id = ? AND path NOT IN (${paths.map(() => "?").join(",")})`
+        ).run(current.project_id, ...paths);
+      } else {
+        db.prepare(`DELETE FROM app_files WHERE project_id = ?`).run(current.project_id);
+      }
+      saveAppFiles(current.project_id, input.files);
+      // 同步本项目独立工作区(磁盘镜像),仅覆盖当前项目目录,项目之间互不影响
+      syncWorkspace(project.slug, input.files);
+    }
+
+    messages = input.messages.map((message) =>
+      addMessage(current.project_id, message.role, message.content, message.agentRole ?? null, current.id)
+    );
+    const endedAt = now();
+    updateRunStep(input.stepKey, {
+      status: "done",
+      thinking: input.thinking || null,
+      thinking_truncated: input.thinkingTruncated ? 1 : 0,
+      context_json: input.contextJson,
+      artifact_id: artifact?.id ?? null,
+      ended_at: endedAt,
+      latency_ms: Math.max(0, Date.now() - Date.parse(currentStep.started_at)),
+      error: null,
+    });
+
+    const status = input.next.status ?? "active";
+    const settleClock = input.next.pauseClock || status !== "active";
+    const remaining = current.deadline_at
+      ? Math.max(0, Date.parse(current.deadline_at) - Date.now())
+      : current.remaining_runtime_ms;
+    const gate = input.next.gate ?? null;
+    updateRun(current.id, {
+      state: input.next.state,
+      status,
+      attempt: 0,
+      gate,
+      gate_at: gate ? endedAt : null,
+      feedback: input.next.feedback ?? null,
+      fix_count: input.next.fixCount ?? current.fix_count,
+      deadline_at: settleClock ? null : current.deadline_at,
+      remaining_runtime_ms: settleClock ? remaining : current.remaining_runtime_ms,
+      termination_code: input.next.terminationCode ?? null,
+      termination_detail: input.next.terminationDetail ?? null,
+      finished_at: status === "active" ? null : endedAt,
+    });
+
+    const artifacts = listArtifacts(current.project_id);
+    const files = listAppFiles(current.project_id);
+    const messageCursor = latestMessageRowid(current.project_id);
+    const updated = getRun(current.id)!;
+    const handoff = buildHandoffPacket({
+      project,
+      run: updated,
+      artifacts,
+      files,
+      nextState: input.next.state,
+      pendingIssues: input.pendingIssues,
+      messageCursor,
+    });
+    const contextJson = JSON.stringify(handoff);
+    updateRun(current.id, { context_json: contextJson });
+
+    if (input.checkpointState) {
+      const activeVersions = Object.fromEntries(
+        artifacts.filter((item) => !item.superseded).map((item) => [item.id, item.version])
+      );
+      checkpoint = saveCheckpoint(
+        current.id,
+        input.checkpointState,
+        JSON.stringify(activeVersions),
+        JSON.stringify(files),
+        String(messageCursor),
+        contextJson
+      );
+    }
+    setProjectStatus(current.project_id, input.next.projectStatus ?? "building");
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+
+  const run = getRun(input.runId)!;
+  const step = getRunStep(input.stepKey)!;
+  return { run, step, artifact, files: listAppFiles(run.project_id), messages, checkpoint };
+}
+
+/** 完成交付:最终消息、项目状态与 run 终态同事务提交 */
+export function completeRun(runId: string, content: string): { run: Run; message: Message } {
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const current = getRun(runId);
+    if (!current || current.status !== "active") throw new Error("运行已结束");
+    const ts = now();
+    const remaining = current.deadline_at
+      ? Math.max(0, Date.parse(current.deadline_at) - Date.now())
+      : current.remaining_runtime_ms;
+    updateRun(runId, {
+      status: "done",
+      state: "done",
+      gate: null,
+      gate_at: null,
+      deadline_at: null,
+      remaining_runtime_ms: remaining,
+      termination_code: null,
+      termination_detail: null,
+      finished_at: ts,
+    });
+    const message = addMessage(current.project_id, "system", content, null, runId);
+    setProjectStatus(current.project_id, "ready");
+    db.exec("COMMIT");
+    return { run: getRun(runId)!, message };
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
 export function saveCheckpoint(
   runId: string,
   state: string,
   artifactVersions: string,
   filesSnapshot: string,
-  messageCursor: string
+  messageCursor: string,
+  contextSnapshot: string | null = null
 ): Checkpoint {
   const db = getDb();
   const id = uid();
@@ -159,9 +599,9 @@ export function saveCheckpoint(
     ((db.prepare(`SELECT COALESCE(MAX(seq), 0) AS m FROM checkpoints WHERE run_id = ?`).get(runId) as { m: number })?.m ??
       0) + 1;
   db.prepare(
-    `INSERT INTO checkpoints (id, run_id, state, seq, artifact_versions, files_snapshot, message_cursor, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, runId, state, seq, artifactVersions, filesSnapshot, messageCursor, ts);
+    `INSERT INTO checkpoints (id, run_id, state, seq, artifact_versions, files_snapshot, message_cursor, context_snapshot, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, runId, state, seq, artifactVersions, filesSnapshot, messageCursor, contextSnapshot, ts);
   // 防膨胀:每个 run 仅保留最近 10 个检查点(文件快照为主要体积来源);
   // 不足 10 个时 MIN(seq) 即最小 seq,seq < MIN 删除 0 行
   db.prepare(
@@ -303,11 +743,15 @@ export function upsertAppFile(projectId: string, path: string, content: string):
     `INSERT INTO app_files (project_id, path, content, updated_at) VALUES (?, ?, ?, ?)
      ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`
   ).run(projectId, path, content, ts);
+  const slug = getProject(projectId)?.slug;
+  if (slug) writeWorkspaceFile(slug, path, content);
   return listAppFiles(projectId);
 }
 
 export function deleteAppFile(projectId: string, path: string): AppFile[] {
   getDb().prepare(`DELETE FROM app_files WHERE project_id = ? AND path = ?`).run(projectId, path);
+  const slug = getProject(projectId)?.slug;
+  if (slug) removeWorkspaceFile(slug, path);
   return listAppFiles(projectId);
 }
 
@@ -357,15 +801,19 @@ export function setProjectGroup(projectId: string, groupId: string | null): Proj
   return getProject(projectId);
 }
 
-/** 删除项目及其全部关联数据(messages/artifacts/app_files/runs/checkpoints 级联清理) */
+/** 删除项目及其全部关联数据(messages/artifacts/app_files/runs/checkpoints 级联清理 + 独立工作区目录) */
 export function deleteProject(projectId: string) {
   const db = getDb();
+  const slug = getProject(projectId)?.slug;
+  db.prepare(`DELETE FROM llm_calls WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)`).run(projectId);
+  db.prepare(`DELETE FROM run_steps WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)`).run(projectId);
   db.prepare(`DELETE FROM checkpoints WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)`).run(projectId);
   db.prepare(`DELETE FROM runs WHERE project_id = ?`).run(projectId);
   db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(projectId);
   db.prepare(`DELETE FROM artifacts WHERE project_id = ?`).run(projectId);
   db.prepare(`DELETE FROM app_files WHERE project_id = ?`).run(projectId);
   db.prepare(`DELETE FROM projects WHERE id = ?`).run(projectId);
+  if (slug) removeWorkspace(slug);
 }
 
 // ---------- 平台设置:app_settings ----------

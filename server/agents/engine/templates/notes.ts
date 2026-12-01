@@ -19,8 +19,9 @@ export function notesTemplate(spec: AppSpec): ComponentFile[] {
 import Sidebar from "./components/Sidebar";
 import Editor from "./components/Editor";
 import type { Note } from "./types";
+import { storageKey } from "./storage";
 
-const STORAGE_KEY = "atoms-notes-v1";
+const STORAGE_KEY = storageKey("notes-v1");
 
 function loadNotes(): Note[] {
   try {

@@ -141,8 +141,9 @@ export default function Numbers() {
 `;
 
   const subscribe = `import { useState, type FormEvent } from "react";
+import { storageKey } from "../storage";
 
-const STORAGE_KEY = "atoms-landing-subs";
+const STORAGE_KEY = storageKey("landing-subs");
 
 export default function Subscribe() {
   const [email, setEmail] = useState("");
