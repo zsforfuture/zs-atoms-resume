@@ -1,6 +1,6 @@
 import { generateCode, makeArchitecture } from "../engine";
 import { getActiveLlm } from "../../llm/client";
-import { callLlmStream, ExecError, requirementContext, summarize, thinkPhase, withThinking } from "./helpers";
+import { callLlmStream, ExecError, requirementContext, summarize } from "./helpers";
 import { RunTerminationError } from "../machine/runControl";
 import { formatRunHandoff, latestActiveArtifact, mergeContextMeta, selectDocument } from "../context";
 import type { Executor } from "../machine/types";
@@ -16,11 +16,8 @@ export function extractComponentPlan(content: string): string[] {
 
 /** 架构师:先思考再输出技术方案与 File Tree Plan(引用 PRD/设计摘要与历史对话);仅未配置 LLM 时使用规则引擎 */
 
-const THINK_SYSTEM =
-  "你是资深前端架构师。这是内部思考阶段:基于 PRD/设计方案与本轮指令,思考组件怎么拆分、数据模型与 localStorage 怎么设计、上一版技术方案(如有)需要改哪些文件。只输出思考本身,300 字以内,不要输出技术方案。";
-
 const ARCH_SYSTEM =
-  "你是资深前端架构师。基于需求上下文(含你的内部思考)输出技术方案(Markdown),必须包含「# 技术方案」标题、架构决策(React+TS+Vite+Tailwind)、数据模型(TS 类型与 localStorage 存储键)、以及 File Tree Plan 代码块——逐行列出组件源码路径,必须含 src/App.tsx,组件拆分至 src/components/*.tsx(至少 3 个),共享类型 src/types.ts。若存在上一版技术方案且要求修订,请增量修改。全文 800 字内。";
+  "你是资深前端架构师。先在内部核对 PRD、设计、本轮指令、组件拆分与数据模型,再输出技术方案(Markdown),不要在正文复述推理。必须包含「# 技术方案」标题、架构决策(React+TS+Vite+Tailwind)、数据模型(TS 类型与 localStorage 存储键)、以及 File Tree Plan 代码块——逐行列出组件源码路径,必须含 src/App.tsx,组件拆分至 src/components/*.tsx(至少 3 个),共享类型 src/types.ts。若存在上一版技术方案且要求修订,请增量修改。全文 800 字内。";
 
 export const architectExecutor: Executor = {
   role: "architect",
@@ -34,13 +31,8 @@ export const architectExecutor: Executor = {
     if (getActiveLlm()) {
       try {
         ctx.stream.start({ type: "architecture", title: `技术方案 · ${spec.appName}` });
-        const thinking = await thinkPhase(
-          ctx,
-          THINK_SYSTEM,
-          `${requirementContext(ctx)}\n\n最新生效 PRD:\n${prd.text}\n\n最新生效设计:\n${design.text}`,
-          2000
-        );
-        ctx.stream.phase("generating");
+        ctx.stream.phase("thinking");
+        let generating = false;
         const { content } = await callLlmStream(
           ctx.run.id,
           [
@@ -49,13 +41,19 @@ export const architectExecutor: Executor = {
               role: "user",
               content: `${requirementContext(ctx)}\n应用:${spec.appName}\n主色:${spec.accent}\n\n最新生效 PRD:\n${prd.text}\n\n最新生效设计:\n${design.text}${
                 previous.text ? `\n\n上一版技术方案(增量修订基底):\n${previous.text}` : ""
-              }${feedback ? `\n\n修订意见:${feedback}` : ""}${formatRunHandoff(ctx.run)}${withThinking("\n\n===== 你的内部思考(参考,请勿原文照搬) =====\n", thinking)}`,
+              }${feedback ? `\n\n修订意见:${feedback}` : ""}${formatRunHandoff(ctx.run)}`,
             },
           ],
           {
             maxTokens: 3600,
             timeoutMs: 60_000,
-            onText: (d) => ctx.stream.text(d),
+            onText: (d) => {
+              if (!generating) {
+                generating = true;
+                ctx.stream.phase("generating");
+              }
+              ctx.stream.text(d);
+            },
             onThinking: (d) => ctx.stream.thinking(d),
           }
         );

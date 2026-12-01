@@ -3,7 +3,7 @@ import { generateCode } from "../engine";
 import { scaffold } from "../engine/templates/scaffold";
 import { productNameFromPrd } from "../engine/intent";
 import { getActiveLlm, LlmEmptyResponseError } from "../../llm/client";
-import { callLlmStream, ExecError, extractJson, requirementContext, thinkPhase, withThinking } from "./helpers";
+import { callLlmStream, ExecError, extractJson, requirementContext } from "./helpers";
 import { RunTerminationError } from "../machine/runControl";
 import {
   formatRunHandoff,
@@ -24,7 +24,7 @@ const NEWLINE = "\n";
 /** 仅接受 src/ 下组件源码(工程壳由 scaffold 保底,禁止 LLM 越权改写构建配置与项目空间存储助手) */
 function sanitizeComponents(files: CodeFile[]): CodeFile[] {
   return files.filter(
-    (f) => /^src\/[\w./-]+\.(tsx|ts)$/.test(f.path) && f.path !== "src/main.tsx" && f.path !== "src/storage.ts"
+    (f) => /^src\/[\w./-]+\.(tsx|ts)$/.test(f.path) && !f.path.endsWith(".d.ts") && f.path !== "src/main.tsx" && f.path !== "src/storage.ts"
   );
 }
 
@@ -80,10 +80,7 @@ function assembleWithLlmPatch(ctx: ExecutorContext, base: CodeFile[], patch: Cod
   return scaffold(productName ? { ...ctx.spec, appName: productName } : ctx.spec, merged);
 }
 
-const THINK_SYSTEM =
-  "你是资深前端工程师。这是内部思考阶段:基于 PRD/技术方案/历史对话与本轮指令,规划每个组件文件的实现要点(状态管理、localStorage 键、事件流、边界情况),以及上一轮代码(如有)需要修改哪些文件与函数。只输出思考本身,400 字以内,不要输出代码。";
-
-const CODE_SYSTEM = `你是资深前端工程师。基于需求与技术方案(含你的内部思考)生成完整组件源码,不要输出 JSON。每个文件严格使用以下格式(路径行单独一行,后接代码块):
+const CODE_SYSTEM = `你是资深前端工程师。先在内部快速确定当前文件接口、状态流与关键逻辑,再基于需求与技术方案生成完整组件源码,不要输出 JSON,不要在正文复述推理。每个文件严格使用以下格式(路径行单独一行,后接代码块):
 --- FILE: src/App.tsx ---
 \`\`\`tsx
 // 完整代码
@@ -91,62 +88,72 @@ const CODE_SYSTEM = `你是资深前端工程师。基于需求与技术方案(�
 每次调用只生成用户指定的「本次目标文件」,禁止同时输出其他文件;只允许 src/ 下组件源码(App.tsx、components/*.tsx、types.ts 以及架构明确要求的其他 src/*.ts)。硬性约定:React 18 + TSX;组件文件默认导出,纯 TS 模块按架构导出命名接口;只允许依赖 react 与相对路径组件;样式用 Tailwind 静态类名(禁止动态拼接),主题色用 var(--accent);数据用 localStorage 持久化,且所有存储键必须通过 storageKey() 生成(从 ./storage 或 ../storage 导入,如 localStorage.setItem(storageKey("items"), ...)),严禁写死全局 key——不同项目共享浏览器存储,必须按项目空间隔离;代码完整可编译,不使用 dangerouslySetInnerHTML。完整文件集共同覆盖 PRD 的全部 P0 功能,当前文件只承担架构分配给它的职责,不得在单个文件中重复实现其他模块;App.tsx 只负责组合模块与轻量交互,复杂规则放入对应引擎或 Hook。界面文案与应用主题一致。内部推理只快速确定本文件接口与关键逻辑,不要推演或预写其他文件,随即直接输出当前文件的完整代码块。`;
 
 /** patch 模式(第 1 次调用):既有文件的最小 diff 输出契约;模型不遵循时由调用方回退整文件契约 */
-const PATCH_SYSTEM = `你是资深前端工程师。本次任务是对既有文件做最小改动,严格输出统一 diff hunks 格式(见用户消息中的格式说明),不要输出完整文件、不要输出 JSON。若改动涉及文件整体结构重写,直接输出整文件契约(--- FILE: 路径 --- 后接完整代码块)。`;
+const PATCH_SYSTEM = `你是资深前端工程师。先在内部核对本轮指令与目标文件的最小修改点,再严格输出统一 diff hunks 格式(见用户消息中的格式说明),不要输出完整文件、不要输出 JSON、不要复述推理。若改动涉及文件整体结构重写,直接输出整文件契约(--- FILE: 路径 --- 后接完整代码块)。`;
 
 /** LLM 生成/修复组件代码,统一逐文件代码块契约;结构问题抛 ExecError 交状态机重试 */
-async function llmCode(ctx: ExecutorContext, base: CodeFile[], thinking: string): Promise<CodeFile[]> {
+async function llmCode(ctx: ExecutorContext, base: CodeFile[]): Promise<CodeFile[]> {
   const { spec, feedback } = ctx;
   const architecture = latestActiveArtifact(ctx.artifacts, "architecture");
   const architectureSelection = selectDocument(architecture, 6000);
   const prd = selectDocument(latestActiveArtifact(ctx.artifacts, "prd"), 5000);
   const plan = extractComponentPlan(architecture?.content ?? "");
   const manifest = (plan.length ? plan : sanitizeComponents(base).map((f) => f.path)).join("\n");
-  // 首次构建的 base 只是无 LLM 时的兜底模板,不能当作需求上下文注入;否则会上万 token 的无关代码,
-  // 既干扰模型按 PRD 实现,也容易让推理模型在正文之前耗尽 max_tokens。仅迭代/修复时注入真实工程文件。
+  // 首次构建的 base 只是无 LLM 时的兜底模板,不能当作需求上下文注入;仅迭代/修复时注入真实工程文件。
   const existingFiles = ctx.files.length ? sanitizeComponents(base) : [];
   const changeRequest = [feedback, spec.instruction].filter(Boolean).join("\n");
-  const fileSelection = selectFileContext({
+  const incremental = ctx.scope?.mode === "incremental" && ctx.scope.files.length > 0;
+  const fileSelection = incremental ? null : selectFileContext({
     files: existingFiles,
     priorityPaths: ["src/App.tsx", ...plan],
     feedback: changeRequest || null,
     maxTokens: 8_000,
   });
-  ctx.stream.context(mergeContextMeta(architectureSelection.meta, fileSelection.meta));
+  ctx.stream.context(incremental
+    ? { incremental: true, selectedFiles: ctx.scope?.files ?? [], reason: "最小 File Contract" }
+    : mergeContextMeta(architectureSelection.meta, ...(fileSelection ? [fileSelection.meta] : [])));
 
   const featureLines = spec.features.map((f) => `- ${f}`).join(NEWLINE);
-  const userParts = [
-    requirementContext(ctx),
-    `应用:${spec.appName}(${spec.tagline})`,
-    `主色:${spec.accentName} ${spec.accent}`,
-    `项目空间:${spec.workspace ?? "shared"}(工程已内置 src/storage.ts,导出 storageKey(name) 与 WORKSPACE;所有 localStorage 键必须经 storageKey() 生成)`,
-    prd.text ? `需求文档(以 PRD 为准):${NEWLINE}${prd.text}` : `核心功能(规则引擎参考):${NEWLINE}${featureLines}`,
-    `最新生效架构:${NEWLINE}${architectureSelection.text}`,
-    `文件清单(需全部覆盖):${NEWLINE}${manifest}`,
-    changeRequest ? `修改意见:${changeRequest}` : "",
-    ctx.scope?.mode === "incremental"
-      ? `影响范围判定(仅修改这些文件,不要改动列表之外的文件):${NEWLINE}${ctx.scope.files.join("、")}${
-          ctx.scope.reason ? `;判定依据:${ctx.scope.reason}` : ""
-        }`
-      : "",
-    existingFiles.length
-      ? `按完整文件选择的当前组件代码(增量修改基底,无对应文件则由你新建):${NEWLINE}${fileSelection.text}`
-      : "首次构建:直接依据 PRD 与架构创建全部组件,不要参考或复述任何内置模板代码。",
-    formatRunHandoff(ctx.run),
-    withThinking(`${NEWLINE}${NEWLINE}===== 你的内部思考(参考,请勿原文照搬) =====${NEWLINE}`, thinking),
-  ].filter(Boolean);
+  const userParts = incremental
+    ? [
+        `项目总需求:${ctx.project.prompt}`,
+        `本轮修改指令:${changeRequest || spec.instruction}`,
+        `应用:${spec.appName};主色:${spec.accentName} ${spec.accent}`,
+        `项目空间:${spec.workspace ?? "shared"};存储键必须经 storageKey() 生成`,
+        `文件清单与接口边界:${NEWLINE}${manifest}`,
+        `影响范围:仅修改 ${ctx.scope?.files.join("、")};其他文件保持不变`,
+      ]
+    : [
+        requirementContext(ctx),
+        `应用:${spec.appName}(${spec.tagline})`,
+        `主色:${spec.accentName} ${spec.accent}`,
+        `项目空间:${spec.workspace ?? "shared"}(工程已内置 src/storage.ts,导出 storageKey(name) 与 WORKSPACE;所有 localStorage 键必须经 storageKey() 生成)`,
+        prd.text ? `需求文档(以 PRD 为准):${NEWLINE}${prd.text}` : `核心功能(规则引擎参考):${NEWLINE}${featureLines}`,
+        `最新生效架构:${NEWLINE}${architectureSelection.text}`,
+        `文件清单(需全部覆盖):${NEWLINE}${manifest}`,
+        changeRequest ? `修改意见:${changeRequest}` : "",
+        existingFiles.length
+          ? `按完整文件选择的当前组件代码(增量修改基底,无对应文件则由你新建):${NEWLINE}${fileSelection?.text ?? ""}`
+          : "首次构建:直接依据 PRD 与架构创建全部组件,不要参考或复述任何内置模板代码。",
+        formatRunHandoff(ctx.run),
+      ];
   const plannedTargets = [...new Set([...plan, ...existingFiles.map((file) => file.path)])];
   const allTargets = plannedTargets.length ? plannedTargets : sanitizeComponents(base).map((file) => file.path);
   const feedbackTargets = changeRequest ? allTargets.filter((target) => changeRequest.includes(target)) : [];
-  // 总管影响范围判定(scope incremental)优先:仅改判定文件,并与现存合法组件路径求交(空则回退现状推导)
-  const scopeTargets = ctx.scope?.mode === "incremental"
-    ? ctx.scope.files.filter((path) => existingFiles.some((file) => file.path === path))
-    : [];
+  // 总管影响范围判定优先:允许现存文件补丁,也允许明确规划的新组件文件。
+  const scopeTargets = ctx.scope?.mode === "incremental" ? ctx.scope.files : [];
   const targets = scopeTargets.length ? scopeTargets : feedbackTargets.length ? feedbackTargets : allTargets;
   const patches: CodeFile[] = [];
   for (const target of targets) {
     const currentTarget = existingFiles.find((candidate) => candidate.path === target);
     let file: CodeFile | null = null;
     let patchHint = "";
+    const typesContract = incremental && target !== "src/types.ts" && (!currentTarget || /["'][^"']*types["']/.test(currentTarget.content))
+      ? existingFiles.find((candidate) => candidate.path === "src/types.ts")
+      : null;
+    const targetParts = [
+      ...userParts,
+      typesContract ? `相关类型契约(只读,禁止在本响应重写):${NEWLINE}${typesContract.content}` : "",
+    ];
 
     // ①既有文件先走最小 diff(1 次调用):响应未命中 patch 形态 / hunk 应用失败 / 空响应
     //   → 回退 ②整文件;新文件 diff 无意义,恒走 ②。每个文件 LLM 调用仍以 2 次封顶,预算结构不变。
@@ -160,7 +167,7 @@ async function llmCode(ctx: ExecutorContext, base: CodeFile[], thinking: string)
             {
               role: "user",
               content: [
-                ...userParts,
+                ...targetParts,
                 `本次目标文件:${target}(只输出该文件的最小 diff hunks,不得重写无关代码;禁止输出第二个文件)`,
                 PATCH_GUIDE,
                 `当前目标文件完整内容(diff 基底,上下文行必须逐字来自该内容,禁止猜测其余部分):${NEWLINE}${currentTarget.content}`,
@@ -208,7 +215,7 @@ async function llmCode(ctx: ExecutorContext, base: CodeFile[], thinking: string)
               {
                 role: "user",
                 content: [
-                  ...userParts,
+                  ...targetParts,
                   `本次目标文件:${target}`,
                   currentTarget
                     ? `当前目标文件完整内容(必须在此基础上修改,不得因共享上下文截断而猜测其接口):${NEWLINE}${currentTarget.content}`
@@ -272,8 +279,7 @@ export const engineerExecutor: Executor = {
     let usedLlm = false;
     if (getActiveLlm()) {
       try {
-        const thinking = await thinkPhase(ctx, THINK_SYSTEM, requirementContext(ctx), 2400);
-        const patch = await llmCode(ctx, base, thinking);
+        const patch = await llmCode(ctx, base);
         files = assembleWithLlmPatch(ctx, base, patch);
         usedLlm = true;
       } catch (err) {

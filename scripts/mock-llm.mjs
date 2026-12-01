@@ -100,9 +100,11 @@ function responseFor(reqBody, system) {
       .map((message) => message.content)
       .join("\n");
     const target = userText.match(/本次目标文件:(src\/[\w./-]+\.(?:tsx|ts))/)?.[1];
-    // patch 协议验证(仅当请求携带 diff 格式说明):Footer 返回真实 hunks 走成功路径,其余文件返回整文件走回退路径
+    // patch 协议验证(仅当请求携带 diff 格式说明):App/Footer 返回真实 hunks,其余文件返回整文件走回退路径
     if (userText.includes("最小 diff hunks")) {
-      if (target === "src/components/Footer.tsx") {
+      if (target === "src/App.tsx") {
+        content = '--- FILE: src/App.tsx ---\n```diff\n@@ -52,4 +52,4 @@\n   return (\n-    <main className="mx-auto max-w-xl p-6">\n+    <main className="mx-auto max-w-xl bg-sky-50 p-6">\n       <Header />\n```';
+      } else if (target === "src/components/Footer.tsx") {
         content = '--- FILE: src/components/Footer.tsx ---\n```diff\n@@ -1,1 +1,1 @@\n-export default function Footer() { return <p className="text-sm text-gray-400">由 Mock LLM 生成</p>; }\n+export default function Footer() { return <p className="text-sm text-gray-400">由 Mock LLM 生成(已修复)</p>; }\n```';
       } else {
         const file = componentFiles(brokenCode ? BROKEN_APP : GOOD_APP).find((item) => item.path === target);

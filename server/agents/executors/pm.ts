@@ -1,17 +1,14 @@
 import { makeDesign } from "../engine";
 import { getActiveLlm } from "../../llm/client";
-import { callLlmStream, ExecError, requirementContext, summarize, thinkPhase, withThinking } from "./helpers";
+import { callLlmStream, ExecError, requirementContext, summarize } from "./helpers";
 import { RunTerminationError } from "../machine/runControl";
 import { formatRunHandoff, latestActiveArtifact, selectDocument } from "../context";
 import type { Executor } from "../machine/types";
 
 /** 产品经理:先思考再规划功能与页面(引用 PRD 摘要与历史对话);仅未配置 LLM 时使用规则引擎 */
 
-const THINK_SYSTEM =
-  "你是资深产品经理。这是内部思考阶段:基于 PRD 与本轮指令,思考功能清单怎么组织、页面信息架构怎么搭、上一版设计(如有)怎么改。只输出思考本身,250 字以内,不要输出设计方案。";
-
 const DESIGN_SYSTEM =
-  "你是资深产品经理。基于 PRD 与需求上下文(含你的内部思考)输出设计方案(Markdown),必须包含「# 设计方案」标题与:功能清单(P0 逐条)、页面结构(信息架构与布局)、视觉规范(主色/字体/圆角/阴影)、交互设计(核心操作与空状态)。若存在上一版设计且要求修订,请增量修改。全文 650 字内。";
+  "你是资深产品经理。先在内部核对 PRD、本轮指令、功能组织与上一版设计的修改点,再输出设计方案(Markdown),不要在正文复述推理。必须包含「# 设计方案」标题与:功能清单(P0 逐条)、页面结构(信息架构与布局)、视觉规范(主色/字体/圆角/阴影)、交互设计(核心操作与空状态)。若存在上一版设计且要求修订,请增量修改。全文 650 字内。";
 
 export const pmExecutor: Executor = {
   role: "pm",
@@ -24,8 +21,8 @@ export const pmExecutor: Executor = {
     if (getActiveLlm()) {
       try {
         ctx.stream.start({ type: "design", title: `设计方案 · ${spec.appName}` });
-        const thinking = await thinkPhase(ctx, THINK_SYSTEM, `${requirementContext(ctx)}\n\n最新生效 PRD:\n${prd.text}`, 1600);
-        ctx.stream.phase("generating");
+        ctx.stream.phase("thinking");
+        let generating = false;
         const { content } = await callLlmStream(
           ctx.run.id,
           [
@@ -34,13 +31,19 @@ export const pmExecutor: Executor = {
               role: "user",
               content: `${requirementContext(ctx)}\n应用:${spec.appName}(${spec.tagline})\n主色:${spec.accentName} ${spec.accent}\n\n最新生效 PRD:\n${prd.text}${
                 design.text ? `\n\n上一版设计方案(增量修订基底):\n${design.text}` : ""
-              }${feedback ? `\n\n修订意见:${feedback}` : ""}${formatRunHandoff(ctx.run)}${withThinking("\n\n===== 你的内部思考(参考,请勿原文照搬) =====\n", thinking)}`,
+              }${feedback ? `\n\n修订意见:${feedback}` : ""}${formatRunHandoff(ctx.run)}`,
             },
           ],
           {
             maxTokens: 3200,
             timeoutMs: 60_000,
-            onText: (d) => ctx.stream.text(d),
+            onText: (d) => {
+              if (!generating) {
+                generating = true;
+                ctx.stream.phase("generating");
+              }
+              ctx.stream.text(d);
+            },
             onThinking: (d) => ctx.stream.thinking(d),
           }
         );

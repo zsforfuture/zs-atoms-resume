@@ -110,7 +110,7 @@ test("正常 mock 流式完成六份 Artifact,思考与 provider usage 全链路
       "architecture", "code", "design", "plan", "prd", "review",
     ]);
     assert.equal(final.step_count, 6);
-    assert.equal(final.llm_call_count, 16); // 五个文档/QA 环节×2 + 工程师思考 1 次 + 逐文件生成 5 次
+    assert.equal(final.llm_call_count, 10); // 总管/分析/设计/架构/QA 各 1 次 + 逐文件生成 5 次
     assert.equal(final.tool_call_count, 7); // 六个 Skill hook + 一次 QA 静态检查
     const filePaths = repo.listAppFiles(project.id).map((file) => file.path);
     assert.ok(!filePaths.includes("src/components/RequirementCard.tsx")); // 首次 LLM 构建不混入内置兜底组件
@@ -125,7 +125,7 @@ test("正常 mock 流式完成六份 Artifact,思考与 provider usage 全链路
     const steps = repo.listRunSteps(run.id);
     assert.equal(steps.filter((step) => step.status === "done").length, 6);
     assert.ok(steps.every((step) => Boolean(step.thinking)));
-    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "done").length, 16);
+    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "done").length, 10);
     assert.ok(repo.listLlmCalls(run.id).every((call) => call.usage_source === "provider"));
   } finally {
     unsubscribe();
@@ -143,13 +143,13 @@ test("单文件空响应仅重试该文件,不回炉整个工程师环节", { ti
 
     const final = repo.getRun(run.id)!;
     assert.equal(final.status, "done");
-    assert.equal(final.llm_call_count, 17);
+    assert.equal(final.llm_call_count, 11);
     const codingSteps = repo.listRunSteps(run.id).filter((step) => step.state === "coding");
     assert.equal(codingSteps.length, 1);
     assert.equal(codingSteps[0].status, "done");
     const calls = repo.listLlmCalls(run.id);
     assert.equal(calls.filter((call) => call.status === "error").length, 1);
-    assert.equal(calls.filter((call) => call.status === "done").length, 16);
+    assert.equal(calls.filter((call) => call.status === "done").length, 10);
     assert.ok(repo.listAppFiles(project.id).some((file) => file.path === "src/App.tsx"));
   } finally {
     await stopMock();
@@ -157,8 +157,8 @@ test("单文件空响应仅重试该文件,不回炉整个工程师环节", { ti
 });
 
 test("坏 PRD 首次失败进入自纠,保留失败审计且无污染 Artifact", { timeout: 20000 }, async () => {
-  // 每个环节先思考后生成:需求分析师主调用为第 4 次,思考调用为第 3 次
-  const stopMock = await startMock({ MOCK_BAD_PRD_UNTIL: "4" });
+  // 单次 Reasoner 调用:总管第 1 次,需求分析师首次主调用为第 2 次
+  const stopMock = await startMock({ MOCK_BAD_PRD_UNTIL: "2" });
   const project = setupProject();
   const events: string[] = [];
   const unsubscribe = subscribe(project.id, (event) => events.push(event.kind));
@@ -178,9 +178,51 @@ test("坏 PRD 首次失败进入自纠,保留失败审计且无污染 Artifact",
     assert.match(prds[0].content, /# 产品需求文档/);
     assert.ok(!prds.some((artifact) => artifact.content.includes("缺少文档标题的测试响应")));
     assert.equal(events.filter((kind) => kind === "retry").length, 1);
-    assert.equal(repo.getRun(run.id)?.llm_call_count, 18); // 2 总管 + 4 分析(失败重试) + 设计/架构/QA×2 + 工程师 6 次
+    assert.equal(repo.getRun(run.id)?.llm_call_count, 11); // 正常 10 次 + 需求分析首次失败 1 次
   } finally {
     unsubscribe();
+    await stopMock();
+  }
+});
+
+test("已有工程局部调色直达最小 diff,跳过完整 SOP 且不改其他源码", { timeout: 20000 }, async () => {
+  const stopMock = await startMock();
+  const project = setupProject();
+  try {
+    const initial = await startRun(project.id, { autoConfirm: true });
+    assert.ok(initial);
+    await runLoop(initial.id);
+    assert.equal(repo.getRun(initial.id)?.status, "done");
+
+    const beforeFiles = repo.listAppFiles(project.id);
+    const beforeOtherSource = new Map(
+      beforeFiles
+        .filter((file) => file.path.startsWith("src/") && file.path !== "src/App.tsx")
+        .map((file) => [file.path, file.content])
+    );
+    repo.addMessage(project.id, "user", "把主区域背景色调成浅蓝色");
+    const run = await startRun(project.id, { autoConfirm: true });
+    assert.ok(run);
+    await runLoop(run.id);
+
+    const final = repo.getRun(run.id)!;
+    assert.equal(final.status, "done");
+    assert.equal(final.step_count, 3);
+    assert.equal(final.llm_call_count, 3);
+    const steps = repo.listRunSteps(run.id);
+    assert.deepEqual(steps.filter((step) => step.status === "done").map((step) => step.state), [
+      "planning", "coding", "reviewing",
+    ]);
+    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "done").length, 3);
+
+    const afterFiles = repo.listAppFiles(project.id);
+    const app = afterFiles.find((file) => file.path === "src/App.tsx");
+    assert.ok(app?.content.includes('className="mx-auto max-w-xl bg-sky-50 p-6"'));
+    assert.notEqual(app?.content, beforeFiles.find((file) => file.path === "src/App.tsx")?.content);
+    for (const [filePath, content] of beforeOtherSource) {
+      assert.equal(afterFiles.find((file) => file.path === filePath)?.content, content, `${filePath} 不应被修改`);
+    }
+  } finally {
     await stopMock();
   }
 });

@@ -1,6 +1,6 @@
 import { reviewCode, runChecks } from "../engine";
 import { getActiveLlm } from "../../llm/client";
-import { callLlmStream, ExecError, extractJson, requirementContext, thinkPhase, withThinking } from "./helpers";
+import { callLlmStream, ExecError, extractJson, requirementContext } from "./helpers";
 import { RunTerminationError, executeTool } from "../machine/runControl";
 import {
   formatRunHandoff,
@@ -16,11 +16,8 @@ interface LlmVerdict {
   issues: string[];
 }
 
-const THINK_SYSTEM =
-  "你是严格的 QA 工程师。这是内部思考阶段:对照项目总需求、PRD 与本轮指令,规划要重点审查的功能点(数据流/持久化/边界/空态),并核对上一轮 QA 失败项(如有)。只输出思考本身,300 字以内,不要输出结论 JSON。";
-
 const VERDICT_SYSTEM =
-  '你是严格的 QA 工程师。基于需求上下文(含你的内部思考)审查组件代码是否覆盖需求功能、交互逻辑是否自洽(状态更新/持久化/空态处理)。输出严格 JSON:{"passed":boolean,"issues":["问题描述"]},无问题 issues 为空数组。只报告确定性问题,不报风格建议。';
+  '你是严格的 QA 工程师。先在内部对照需求、静态检查与上一轮失败项确定审查重点,再审查组件代码的功能覆盖与交互自洽性(状态更新/持久化/空态)。正文只输出严格 JSON:{"passed":boolean,"issues":["问题描述"]},无问题 issues 为空数组,不要复述推理。只报告确定性问题,不报风格建议。';
 
 /** QA 工程师:先思考审查重点,再静态检查(硬门槛)+ LLM 语义审查(功能覆盖/交互合理性),合并结论 */
 export const qaExecutor: Executor = {
@@ -31,13 +28,17 @@ export const qaExecutor: Executor = {
     ctx.stream.phase("validating");
     const checks = await executeTool(ctx.run.id, "qa.static_check", () => runChecks(spec, ctx.files));
     const staticFailures = checks.filter((c) => !c.ok).map((c) => `${c.name}:${c.detail}`);
+    const incremental = ctx.scope?.mode === "incremental" && ctx.scope.files.length > 0;
     const requirement = selectDocument(latestActiveArtifact(ctx.artifacts, "prd"), 4000);
     const fileSelection = selectFileContext({
       files: ctx.files,
-      priorityPaths: ["src/App.tsx"],
+      priorityPaths: incremental ? [...(ctx.scope?.files ?? []), "src/App.tsx"] : ["src/App.tsx"],
       feedback: ctx.feedback,
-      maxTokens: 10_000,
+      maxTokens: incremental ? 6_000 : 10_000,
     });
+    const reviewRequirement = incremental
+      ? `项目总需求:${ctx.project.prompt}\n本轮修改指令:${ctx.spec.instruction ?? ctx.feedback ?? "局部修复"}`
+      : `${requirementContext(ctx)}\n\n最新生效 PRD:\n${requirement.text}`;
     ctx.stream.context(mergeContextMeta(requirement.meta, fileSelection.meta));
     const checkSummary = checks.map((check) => `${check.ok ? "通过" : "失败"} · ${check.name}: ${check.detail}`).join("\n");
 
@@ -58,26 +59,20 @@ export const qaExecutor: Executor = {
     let verdict: LlmVerdict | null = null;
     if (getActiveLlm()) {
       try {
-        const thinking = await thinkPhase(
-          ctx,
-          THINK_SYSTEM,
-          `${requirementContext(ctx)}\n\n最新生效 PRD:\n${requirement.text}\n\n静态检查结果:\n${checkSummary}\n\n待审查代码清单:\n${fileSelection.meta.selectedFiles.join("、")}`,
-          4000
-        );
-        ctx.stream.phase("generating");
+        ctx.stream.phase("thinking");
         const raw = await callLlmStream(
           ctx.run.id,
           [
             { role: "system", content: VERDICT_SYSTEM },
             {
               role: "user",
-              content: `${requirementContext(ctx)}\n\n最新生效 PRD:\n${requirement.text}\n\n静态检查结果:\n${checkSummary}\n\n按完整文件选择的待审查代码:\n${fileSelection.text}${formatRunHandoff(ctx.run)}${withThinking("\n\n===== 你的内部思考(参考,请勿原文照搬) =====\n", thinking)}`,
+              content: `${reviewRequirement}\n\n静态检查结果:\n${checkSummary}\n\n按完整文件选择的待审查代码:\n${fileSelection.text}${incremental ? "" : formatRunHandoff(ctx.run)}`,
             },
           ],
           {
-            maxTokens: 8000,
+            maxTokens: 4000,
             timeoutMs: 60_000,
-            // JSON 结论不过正文通道,仅透传思考
+            // JSON 结论不过正文通道,仅透传同一次调用的思考
             onThinking: (d) => ctx.stream.thinking(d),
           }
         );

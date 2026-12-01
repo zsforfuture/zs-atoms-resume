@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { buildSpec } from "../server/agents/engine";
 import { buildHistoryText } from "../server/agents/context";
 import { productNameFromPrd } from "../server/agents/engine/intent";
-import { sanitizeScope } from "../server/agents/machine/supervisor";
+import { inferLocalScope, sanitizeScope } from "../server/agents/machine/supervisor";
 import type { ExecutorContext } from "../server/agents/machine/types";
 import type { AppFile, Message } from "../lib/types";
 
@@ -43,6 +43,9 @@ test("迭代指令继承形态与名称,不覆盖原始需求", () => {
   assert.equal(iter.kind, "app");
   assert.equal(iter.appName, "俄罗斯方块游戏");
   assert.equal(iter.accent, "#3b82f6");
+  const local = buildSpec("把主区域背景色调成浅蓝色", base);
+  assert.equal(local.accent, base.accent);
+  assert.equal(local.accentName, base.accentName);
 });
 
 test("文件修复指令不覆盖项目名,显式命名仍允许改名", () => {
@@ -76,7 +79,7 @@ test("历史对话按新→旧裁剪保留最近指令,并标记更早省略", (
   assert.ok(truncated.startsWith("历史对话("));
 });
 
-test("总管影响范围清洗:增量清单与现存文件求交、去重并过滤保护文件", () => {
+test("总管影响范围清洗:增量清单保留明确的新组件、去重并过滤保护文件", () => {
   const ctx = scopeCtx(["src/App.tsx", "src/components/Header.tsx", "src/types.ts"]);
   const scope = sanitizeScope(
     {
@@ -88,6 +91,7 @@ test("总管影响范围清洗:增量清单与现存文件求交、去重并过�
         "src/storage.ts", // 项目空间存储助手,过滤
         "src/vite-env.d.ts", // 非法扩展名,过滤
         "src/components/Header.tsx",
+        "src/components/ColorPicker.tsx",
       ],
       reason: "只改头部样式",
     },
@@ -95,7 +99,7 @@ test("总管影响范围清洗:增量清单与现存文件求交、去重并过�
   );
   assert.deepEqual(scope, {
     mode: "incremental",
-    files: ["src/App.tsx", "src/components/Header.tsx"],
+    files: ["src/App.tsx", "src/components/Header.tsx", "src/components/ColorPicker.tsx"],
     reason: "只改头部样式",
   });
 });
@@ -108,9 +112,8 @@ test("总管影响范围清洗:文件数超上限截断为 12 个", () => {
   assert.equal(scope.files.length, 12);
 });
 
-test("总管影响范围清洗:增量交集为空/非法 mode/非数组 files 一律退化为 null", () => {
-  // 增量清单与现存文件无交集 → null(编码环节仍需有目标)
-  assert.equal(sanitizeScope({ mode: "incremental", files: ["src/App.tsx"] }, scopeCtx(["src/types.ts"])), null);
+test("总管影响范围清洗:空清单/非法 mode/非数组 files 一律退化为 null", () => {
+  assert.equal(sanitizeScope({ mode: "incremental", files: [] }, scopeCtx(["src/types.ts"])), null);
   // mode 非法 → null
   assert.equal(sanitizeScope({ mode: "tiny", files: ["src/App.tsx"] }, scopeCtx(["src/App.tsx"])), null);
   // files 缺失/非数组 → null
@@ -119,6 +122,20 @@ test("总管影响范围清洗:增量交集为空/非法 mode/非数组 files �
   // 非对象输入 → null
   assert.equal(sanitizeScope(null, scopeCtx(["src/App.tsx"])), null);
   assert.equal(sanitizeScope("incremental", scopeCtx(["src/App.tsx"])), null);
+});
+
+test("局部调色指令确定性定位 App,显式文件路径优先且整体重构不进入快速路径", () => {
+  const ctx = scopeCtx(["src/App.tsx", "src/components/Header.tsx"]);
+  ctx.spec = { instruction: "把主色和背景色调成深海蓝" } as ExecutorContext["spec"];
+  assert.deepEqual(inferLocalScope(ctx), {
+    mode: "incremental",
+    files: ["src/App.tsx"],
+    reason: "明确的局部样式或文案修改",
+  });
+  ctx.spec.instruction = "只修改 src/components/Header.tsx 的标题文案";
+  assert.deepEqual(inferLocalScope(ctx)?.files, ["src/components/Header.tsx"]);
+  ctx.spec.instruction = "重构整个应用的颜色系统";
+  assert.equal(inferLocalScope(ctx), null);
 });
 
 test("总管影响范围清洗:full 模式保留模式与依据,但不携带文件清单", () => {

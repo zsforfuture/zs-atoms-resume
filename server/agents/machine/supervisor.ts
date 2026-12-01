@@ -2,15 +2,14 @@ import type { ArtifactType, MachineState, RunScope } from "@/lib/types";
 import { parseRunBudgetPolicy } from "@/lib/types";
 import type { Executor, ExecutorContext } from "./types";
 import { getActiveLlm } from "../../llm/client";
-import { callLlmStream, ExecError, extractJson, requirementContext, summarize, thinkPhase, withThinking } from "../executors/helpers";
+import { callLlmStream, ExecError, extractJson, requirementContext, summarize } from "../executors/helpers";
 import { RunTerminationError } from "./runControl";
 import { contextMetaForText, formatRunHandoff, latestActiveArtifact, selectDocument } from "../context";
 
 /**
- * 项目总管(Supervisor):先思考、再规划。
- * LLM 路径两段式——①内部思考(盘点需求完成度/历史对话/产物与文件状态,进入思维通道);
- * ②执行计划(具体到功能点,并输出 continue_state 决策,允许跳过已完成环节)。
- * 「继续完成」等迭代指令下,决策来自真实项目状态而非公式化 SOP。
+ * 项目总管(Supervisor):单次 Reasoner 调用内先思考、再规划。
+ * 推理内容进入思维通道,正文输出执行计划与 continue_state/scope 决策。
+ * 小改动在已有合格产物上直达 coding,仅修改最小文件范围;复杂需求仍按缺口走完整 SOP。
  */
 
 export const SOP_STATE_ORDER: MachineState[] = [
@@ -60,7 +59,7 @@ const MAX_SCOPE_FILES = 12;
 /**
  * 清洗总管 LLM 输出的影响范围:
  * - mode 必须为 full/incremental;files 必须全部是合法工程组件路径(去重、上限 12);
- * - incremental 只保留现存文件交集,交集为空则整体弃用(退化为全量,保证编码仍有目标);
+ * - incremental 保留模型明确列出的现存或新增文件;为空则弃用,绝不自行扩大范围;
  * - 任何非法输入一律返回 null,行为退化等同现状,绝不抛错。
  */
 export function sanitizeScope(raw: unknown, ctx: ExecutorContext): RunScope | null {
@@ -70,14 +69,12 @@ export function sanitizeScope(raw: unknown, ctx: ExecutorContext): RunScope | nu
   if (!Array.isArray(candidate.files)) return null;
   const files = [
     ...new Set(candidate.files.filter((file): file is string => typeof file === "string")),
-  ].filter((path) => SCOPE_PATH.test(path) && !SCOPE_EXCLUDED.has(path)).slice(0, MAX_SCOPE_FILES);
+  ].filter((path) => SCOPE_PATH.test(path) && !path.endsWith(".d.ts") && !SCOPE_EXCLUDED.has(path)).slice(0, MAX_SCOPE_FILES);
   if (candidate.mode === "incremental") {
-    const existing = new Set(ctx.files.map((file) => file.path));
-    const narrowed = files.filter((path) => existing.has(path));
-    if (!narrowed.length) return null;
+    if (!files.length) return null;
     return {
       mode: "incremental",
-      files: narrowed,
+      files,
       reason: typeof candidate.reason === "string" ? candidate.reason.slice(0, 120) || undefined : undefined,
     };
   }
@@ -86,6 +83,19 @@ export function sanitizeScope(raw: unknown, ctx: ExecutorContext): RunScope | nu
     files: [],
     reason: typeof candidate.reason === "string" ? candidate.reason.slice(0, 120) || undefined : undefined,
   };
+}
+
+/** 明确的局部样式/文案指令走确定性快速路径,避免模型漏填 scope 时白跑完整 SOP。 */
+export function inferLocalScope(ctx: ExecutorContext): RunScope | null {
+  const instruction = ctx.spec.instruction?.trim() ?? "";
+  if (!instruction || !ctx.files.length) return null;
+  if (/(重做|重构|重新设计|全部重写|整个应用|全新构建)/i.test(instruction)) return null;
+  if (!/(调色|颜色|主色|配色|背景色|字体|字号|圆角|间距|阴影|文案|标题|按钮文字|局部样式)/i.test(instruction)) return null;
+  const mentioned = ctx.files.map((file) => file.path).filter((path) => instruction.includes(path));
+  const fallback = ctx.files.find((file) => file.path === "src/App.tsx")?.path;
+  const files = mentioned.length ? mentioned : fallback ? [fallback] : [];
+  if (!files.length) return null;
+  return { mode: "incremental", files, reason: "明确的局部样式或文案修改" };
 }
 
 /** 项目状态盘点:给总管 LLM 决定「继续做什么」的事实基础 */
@@ -148,18 +158,15 @@ ${steps}
 - 临时网络/限流故障:单次调用自动退避补试 1 次
 - 单步骤自纠上限:1 次(首次失败后共执行 2 轮,失败原因注入模型)
 - 检查点回滚上限:1 次(回退上游重做)
-- QA 返工上限:3 次
-- 本轮 LLM 调用预算:${parseRunBudgetPolicy(ctx.run).maxLlmCalls} 次
-- 本轮总 Token 预算:${parseRunBudgetPolicy(ctx.run).maxTokens}
-- 本轮执行步骤预算:${parseRunBudgetPolicy(ctx.run).maxSteps} 次
+- QA 返工:有实质进展则继续,相同代码/产物重复出现时停止
+- 本轮 LLM 动态额度:${parseRunBudgetPolicy(ctx.run).maxLlmCalls} 次
+- 本轮 Token 动态额度:${parseRunBudgetPolicy(ctx.run).maxTokens}
+- 本轮执行步骤动态额度:${parseRunBudgetPolicy(ctx.run).maxSteps} 次
 ${feedbackLine}`;
 }
 
-const THINK_SYSTEM =
-  "你是项目总管(Orion)。这是内部思考阶段:基于项目总需求、历史对话与本轮指令,盘点项目状态,判断需求是否已满足、哪些 SOP 环节已有合格产物可以跳过、本轮应当从哪个环节继续、具体要做什么(落到功能点与文件,不要泛泛而谈)。只输出思考本身,500 字以内,不要输出执行计划。";
-
 const PLAN_SYSTEM =
-  "你是项目总管(Orion)。基于你的内部思考与项目状态,输出本轮执行计划(Markdown),以「# 执行计划」为标题。计划必须围绕用户的真实需求展开,禁止照搬流程模板:①需求理解——用一两句话复述你要解决什么问题、核心功能点是什么;②本轮动作——逐个环节说明具体做什么(落到功能点/文件/修改点),对已有合格产物而跳过的环节说明跳过原因;③主要风险与验收关注点。不要罗列预算数字与确认门流程(系统另行展示)。最后一行单独输出 JSON,格式:{\"continue_state\":\"<第一个未完成环节>\",\"scope\":{\"mode\":\"full|incremental\",\"files\":[\"src/xx.tsx\"],\"reason\":\"一句话\"}}。continue_state 取值必须来自 analyzing/designing/architecting/coding/reviewing/delivering;若项目已满足需求无需再构建,输出 delivering。scope 用于判定影响范围:若是增量诉求(bug 修复/小功能),mode 必须为 incremental 且 files 必须列出「项目状态盘点」中现存、需要修改的工程文件路径(仅 src/ 下现有 .tsx/.ts,不要列清单外文件);若为全新构建或需整体重构,输出 mode=full(files 可为空数组)。files 不允许包含 src/main.tsx、src/storage.ts。全文 600 字内。";
+  "你是项目总管(Orion)。先在内部盘点总需求、历史对话、本轮指令、产物与文件状态,再输出本轮执行计划(Markdown),不要把内部推理写入正文。计划以「# 执行计划」为标题,围绕真实需求说明:①需求理解;②本轮动作与跳过环节的原因,落到功能点/文件/修改点;③主要风险与验收关注点。已有完整工程时,调色、文案、局部样式、bug 修复或小功能必须优先 continue_state=coding 且 scope.mode=incremental,只列最少现存或确需新增的 src 文件,不得重跑 PRD/设计/架构;整体重构或影响范围无法局部化时才回退上游。若无需改代码只验收可输出 reviewing,需求已全部满足输出 delivering。不要罗列预算数字与确认门流程。最后一行单独输出 JSON:{\"continue_state\":\"analyzing|designing|architecting|coding|reviewing|delivering\",\"scope\":{\"mode\":\"full|incremental\",\"files\":[\"src/xx.tsx\"],\"reason\":\"一句话\"}}。incremental 的 files 仅允许 src/ 下 .tsx/.ts,排除 src/main.tsx、src/storage.ts;full 的 files 为空数组。全文 600 字内。";
 
 export const supervisorExecutor: Executor = {
   role: "supervisor",
@@ -176,27 +183,30 @@ export const supervisorExecutor: Executor = {
     let decision = firstGap;
     let corrected: string | null = null;
     let scope: RunScope | null = null;
+    let fastPath = false;
 
     if (getActiveLlm()) {
       try {
         ctx.stream.start({ type: "plan", title: `执行计划 · ${ctx.spec.appName}` });
-        // ①思考:先明确「继续完成什么」,思考文本进入思维通道(不回灌正文)
-        const thinking = await thinkPhase(ctx, THINK_SYSTEM, dynamicContext, 2400);
-        // ②规划:结合思考输出执行计划 + continue_state 决策
-        ctx.stream.phase("generating");
+        // Reasoner 在同一次物理请求内先推理再输出计划,避免重复发送完整项目背景。
+        ctx.stream.phase("thinking");
+        let generating = false;
         const { content } = await callLlmStream(
           ctx.run.id,
           [
             { role: "system", content: PLAN_SYSTEM },
-            {
-              role: "user",
-              content: `${dynamicContext}${withThinking("\n\n===== 你的内部思考(供规划参考,请勿直接复制) =====\n", thinking)}`,
-            },
+            { role: "user", content: dynamicContext },
           ],
           {
             maxTokens: 3200,
             timeoutMs: 60_000,
-            onText: (d) => ctx.stream.text(d),
+            onText: (d) => {
+              if (!generating) {
+                generating = true;
+                ctx.stream.phase("generating");
+              }
+              ctx.stream.text(d);
+            },
             onThinking: (d) => ctx.stream.thinking(d),
           }
         );
@@ -217,8 +227,13 @@ export const supervisorExecutor: Executor = {
             decision = decided as MachineState;
           }
         }
-        // 影响范围判定:解析失败/非法一律退化为 null(等同现状全量)由执行层兜底,绝不因 scope 抛错
+        // 影响范围判定:显式 full 必须尊重;仅在模型未提供 scope 时对明确局部指令做确定性兜底。
         scope = sanitizeScope(parsed?.scope, ctx);
+        if (!scope && parsed?.scope == null) scope = inferLocalScope(ctx);
+        if (scope?.mode === "incremental" && firstGap === "reviewing") {
+          fastPath = decision !== "coding";
+          decision = "coding";
+        }
         plan = content;
       } catch (err) {
         // 已配置 LLM 时不再静默降级模板计划:失败一律交状态机自纠重试 → 回滚 → 终止
@@ -227,10 +242,21 @@ export const supervisorExecutor: Executor = {
       }
     }
 
+    if (!plan && firstGap === "reviewing") {
+      scope = inferLocalScope(ctx);
+      if (scope) {
+        decision = "coding";
+        fastPath = true;
+      }
+    }
+
     // 确定性计划:同样经现场流一次性输出(LLM 路径已由上方 start + 流式推送)
     let fallback = plan ?? makePlanText(ctx);
     if (plan && corrected) {
       fallback = `${plan}\n\n> ⚠️ 决策校正:模型给出的 continue_state=${corrected} 越过首个未完成环节,已按项目实际状态纠正为 ${firstGap}。`;
+    }
+    if (fastPath && scope) {
+      fallback += `\n\n> 小改动快速路径:跳过需求、设计与架构,仅对 ${scope.files.join("、")} 生成最小 diff,随后执行针对性质检。`;
     }
     if (!plan) {
       ctx.stream.start({ type: "plan", title: `执行计划 · ${ctx.spec.appName}` });
