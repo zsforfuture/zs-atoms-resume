@@ -51,6 +51,7 @@ import { rollbackToPrevious } from "./rollback";
 import { applySkillEffects } from "../../skillHooks";
 import {
   assertRunActive,
+  assertStepProgress,
   beforeStep,
   beforeToolCall,
   publishRunMetrics,
@@ -64,7 +65,6 @@ import type { Executor, ExecutorContext, StepResult, StepStream } from "./types"
 
 /** 单进程状态机;权威反馈、预算与自动确认全部持久化在 run */
 const MAX_RETRY = 1;
-const MAX_FIX = 3;
 export const GATE_TIMEOUT_MS = Number(process.env.ATOMS_GATE_TIMEOUT_MS ?? 24 * 3600 * 1000);
 const RUN_STALE_MS = Number(process.env.ATOMS_RUN_STALE_MS ?? 5 * 60 * 1000);
 const THINKING_CAP = 12_000;
@@ -369,23 +369,14 @@ function successCommitInput(
       } else {
         const failures = result.qa?.failures ?? ["未知质检问题"];
         pendingIssues = failures;
-        if (run.fix_count + 1 > MAX_FIX) {
-          const detail = `QA 连续 ${MAX_FIX} 次质检未通过,问题集中在:${failures.slice(0, 3).join("; ")}`;
-          next.state = "error";
-          next.status = "error";
-          next.projectStatus = "error";
-          next.terminationCode = "execution_error";
-          next.terminationDetail = detail;
-          messages.push({ role: "system", content: `❌ 任务终止(需人工介入):${detail}` });
-        } else {
-          next.state = "fixing";
-          next.fixCount = run.fix_count + 1;
-          next.feedback = `QA 未通过项:${failures.join("; ")}`;
-          messages.push({
-            role: "system",
-            content: `🧪 QA 驳回(第 ${run.fix_count + 1}/${MAX_FIX} 次):${failures.join("; ")}`,
-          });
-        }
+        // 返工由「相同代码/产物指纹」判停,不再用固定次数打断仍在推进的修复。
+        next.state = "fixing";
+        next.fixCount = run.fix_count + 1;
+        next.feedback = `QA 未通过项:${failures.join("; ")}`;
+        messages.push({
+          role: "system",
+          content: `🧪 QA 驳回(第 ${run.fix_count + 1} 次):${failures.join("; ")}`,
+        });
       }
       break;
     default:
@@ -458,6 +449,7 @@ async function executeStep(run: Run): Promise<void> {
         beforeToolCall(run.id, `skill:${skillId}`)
       );
       assertRunActive(run.id);
+      assertStepProgress(fresh, result, ctx.files);
       const input = successCommitInput(fresh, executor, result, step, stream, applied);
       const committed = commitStepSuccess(input);
       publishCommittedStep(fresh, input, committed);

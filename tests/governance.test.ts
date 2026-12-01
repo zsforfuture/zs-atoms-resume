@@ -13,7 +13,7 @@ process.env.OPENAI_API_KEY = "";
 process.env.ANTHROPIC_API_KEY = "";
 process.env.ATOMS_LLM_RETRY_BASE_MS = "1";
 
-const { defaultRunBudgetPolicy } = await import("../lib/types");
+const { defaultRunBudgetPolicy, parseRunBudgetPolicy } = await import("../lib/types");
 const {
   createProject,
   createRun,
@@ -27,6 +27,7 @@ const {
 const { getDb } = await import("../server/db");
 const {
   assertRunActive,
+  assertStepProgress,
   beforeStep,
   beforeToolCall,
   callGovernedLlm,
@@ -58,26 +59,22 @@ after(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-test("步骤预算触界:立即终止、上报且无重试/回滚/产物", () => {
+test("步骤执行额度触界:自动扩展并继续,不终止、不清零累计用量", () => {
   const { project, run } = setup({ maxSteps: 0 });
   const events: string[] = [];
   const unsubscribe = subscribe(project.id, (event) => events.push(event.kind));
   try {
-    assert.throws(() => beforeStep(run, "analyst"), (error) => {
-      expectTermination(error, run.id, "budget_steps");
-      return true;
-    });
+    const step = beforeStep(run, "analyst");
     const final = getRun(run.id)!;
-    assert.equal(final.status, "error");
-    assert.equal(final.termination_code, "budget_steps");
-    assert.equal(final.rollback_count, 0);
-    assert.equal(final.fix_count, 0);
-    assert.equal(getProject(project.id)?.status, "error");
-    assert.equal(listRunSteps(run.id).length, 0);
-    assert.equal(listArtifacts(project.id).length, 0);
-    assert.ok(events.includes("run_end"));
+    assert.equal(final.status, "active");
+    assert.equal(final.step_count, 1);
+    assert.ok(parseRunBudgetPolicy(final).maxSteps >= 1);
+    assert.equal(getProject(project.id)?.status, "building");
+    assert.equal(listRunSteps(run.id).length, 1);
+    assert.ok(!events.includes("run_end"));
     assert.ok(!events.includes("retry"));
     assert.ok(!events.includes("rollback"));
+    assert.equal(step.status, "running");
   } finally {
     unsubscribe();
     releaseRun(run.id);
@@ -99,45 +96,85 @@ test("工具预算触界:不执行工具且生成持久化终态", () => {
   }
 });
 
-test("LLM 次数预算触界:预检阶段零新增请求", async () => {
-  const { run } = setup({ maxLlmCalls: 0 });
+test("同一原子步骤重复调用同名工具:识别 tool_loop 并在第四次前终止", () => {
+  const { run } = setup();
+  updateRun(run.id, { state: "reviewing", attempt: 1 });
   try {
-    await assert.rejects(callGovernedLlm(run.id, [{ role: "user", content: "不得发送" }]), (error) => {
-      expectTermination(error, run.id, "budget_llm_calls");
+    beforeStep(getRun(run.id)!, "qa");
+    for (let index = 0; index < 3; index++) beforeToolCall(run.id, "qa.static_check");
+    assert.throws(() => beforeToolCall(run.id, "qa.static_check"), (error) => {
+      expectTermination(error, run.id, "tool_loop");
       return true;
     });
-    assert.equal(listLlmCalls(run.id).length, 0);
-    assert.equal(getRun(run.id)?.llm_call_count, 0);
-    assert.equal(getRun(run.id)?.rollback_count, 0);
+    assert.equal(getRun(run.id)?.tool_call_count, 3);
+    assert.equal(getRun(run.id)?.termination_code, "tool_loop");
+  } finally {
+    releaseRun(run.id);
+  }
+});
+
+test("编码再次产生完全相同文件与产物:识别 no_progress,不重复提交", () => {
+  const { run } = setup();
+  const active = updateRun(run.id, { state: "fixing", attempt: 1 })!;
+  const files = [{ path: "src/App.tsx", content: "export default function App(){return null}" }];
+  const result = { files, artifact: { content: files[0].content } };
+  try {
+    assertStepProgress(active, result, files);
+    assert.throws(() => assertStepProgress(active, result, files), (error) => {
+      expectTermination(error, run.id, "no_progress");
+      return true;
+    });
+    assert.equal(getRun(run.id)?.termination_code, "no_progress");
     assert.equal(listArtifacts(run.project_id).length, 0);
   } finally {
     releaseRun(run.id);
   }
 });
 
-test("Token 预算触界:调用前终止,后续调用不降级、不重试", async () => {
+test("LLM 次数执行额度触界:自动扩展后仍发送请求并完成记账", async () => {
+  await withHttpServer((_req, res) => {
+    fragmentedSse(res, [dataFrame({ choices: [{ delta: { content: "继续完成" } }] }), "data: [DONE]\n\n"]);
+  }, async (baseUrl) => {
+    process.env.DEEPSEEK_BASE_URL = `${baseUrl}/v1`;
+    const { run } = setup({ maxLlmCalls: 0 });
+    try {
+      const result = await callGovernedLlm(run.id, [{ role: "user", content: "继续当前任务" }], { maxTokens: 20 });
+      assert.equal(result.content, "继续完成");
+      assert.equal(listLlmCalls(run.id).length, 1);
+      assert.equal(getRun(run.id)?.llm_call_count, 1);
+      assert.equal(getRun(run.id)?.status, "active");
+      assert.ok(parseRunBudgetPolicy(getRun(run.id)!).maxLlmCalls >= 1);
+    } finally {
+      releaseRun(run.id);
+    }
+  });
+});
+
+test("Token 执行额度触界:按当前输入与输出需求扩展,成功后不 retroactive 终止", async () => {
   const { project, run } = setup({ maxTokens: 1 });
   const events: string[] = [];
   const unsubscribe = subscribe(project.id, (event) => events.push(event.kind));
-  try {
-    await assert.rejects(callGovernedLlm(run.id, [{ role: "user", content: "超出预算" }]), (error) => {
-      expectTermination(error, run.id, "budget_tokens");
-      return true;
-    });
-    await assert.rejects(callGovernedLlm(run.id, [{ role: "user", content: "迟到请求" }]), (error) => {
-      expectTermination(error, run.id, "budget_tokens");
-      return true;
-    });
-    assert.equal(listLlmCalls(run.id).length, 0);
-    assert.equal(listArtifacts(project.id).length, 0);
-    assert.equal(getRun(run.id)?.rollback_count, 0);
-    assert.equal(events.filter((kind) => kind === "run_end").length, 1);
-    assert.ok(!events.includes("retry"));
-    assert.ok(!events.includes("rollback"));
-  } finally {
-    unsubscribe();
-    releaseRun(run.id);
-  }
+  await withHttpServer((_req, res) => {
+    fragmentedSse(res, [dataFrame({ choices: [{ delta: { content: "任务继续" } }] }), "data: [DONE]\n\n"]);
+  }, async (baseUrl) => {
+    process.env.DEEPSEEK_BASE_URL = `${baseUrl}/v1`;
+    try {
+      const result = await callGovernedLlm(run.id, [{ role: "user", content: "需要超过一 Token 的输入" }], { maxTokens: 20 });
+      assert.equal(result.content, "任务继续");
+      const final = getRun(run.id)!;
+      assert.equal(final.status, "active");
+      assert.equal(listLlmCalls(run.id).length, 1);
+      assert.ok(parseRunBudgetPolicy(final).maxTokens > 1);
+      assert.ok((final.total_tokens ?? 0) > 0);
+      assert.equal(listArtifacts(project.id).length, 0);
+      assert.ok(!events.includes("run_end"));
+      assert.ok(!events.includes("retry"));
+      assert.ok(!events.includes("rollback"));
+    } finally {
+      unsubscribe();
+      releaseRun(run.id);
+    }
+  });
 });
 
 test("持久化 deadline 触界:运行时间终止且项目不停留 building", () => {
@@ -255,7 +292,7 @@ test("思考阶段 HTTP 400 不吞错、不自动重试", async () => {
   });
 });
 
-test("临时故障补试仍受 LLM 次数硬预算约束", async () => {
+test("临时故障补试自动扩展 LLM 执行额度且逐次记账", async () => {
   let requests = 0;
   await withHttpServer((_req, res) => {
     requests++;
@@ -266,12 +303,11 @@ test("临时故障补试仍受 LLM 次数硬预算约束", async () => {
     updateRun(run.id, { state: "analyzing", attempt: 1 });
     try {
       beforeStep(getRun(run.id)!, "analyst");
-      await assert.rejects(callGovernedLlm(run.id, [{ role: "user", content: "测试预算" }]), (error) => {
-        expectTermination(error, run.id, "budget_llm_calls");
-        return true;
-      });
-      assert.equal(requests, 1);
-      assert.equal(listLlmCalls(run.id).length, 1);
+      await assert.rejects(callGovernedLlm(run.id, [{ role: "user", content: "测试动态额度" }]), /503|unavailable/);
+      assert.equal(requests, 2);
+      assert.equal(listLlmCalls(run.id).length, 2);
+      assert.equal(getRun(run.id)?.status, "active");
+      assert.ok(parseRunBudgetPolicy(getRun(run.id)!).maxLlmCalls >= 2);
     } finally {
       releaseRun(run.id);
     }

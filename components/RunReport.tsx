@@ -16,6 +16,8 @@ const TERMINATION_LABEL: Record<string, string> = {
   budget_tokens: "Token 预算",
   budget_llm_calls: "LLM 调用预算",
   budget_tool_calls: "工具调用预算",
+  tool_loop: "工具循环",
+  no_progress: "无实质进展",
   run_timeout: "执行时间",
   user_cancelled: "手动停止",
   execution_error: "执行错误",

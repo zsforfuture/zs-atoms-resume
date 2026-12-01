@@ -183,7 +183,7 @@ export default function BuildProgress({
       {run && policy && (
         <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-0.5 border-t border-ink-100 pt-1.5 font-mono text-[10px] tabular-nums text-ink-400">
           <span>步骤 {run.step_count ?? "未知"}/{policy.maxSteps}</span>
-          <span>Token {estimated ? "≈" : ""}{compact(run.total_tokens)}/{compact(policy.maxTokens)}</span>
+          <span title="Token、步骤与 LLM 次数为动态执行额度,触界后自动扩展">Token {estimated ? "≈" : ""}{compact(run.total_tokens)}/{compact(policy.maxTokens)}(动态)</span>
           <span>LLM {run.llm_call_count ?? "未知"}/{policy.maxLlmCalls}</span>
           <span>工具 {run.tool_call_count ?? "未知"}/{policy.maxToolCalls}</span>
           <span className="ml-auto">usage {run.usage_source}</span>

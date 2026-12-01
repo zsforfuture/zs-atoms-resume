@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { publish } from "../../events";
 import {
   addMessage,
@@ -55,17 +56,30 @@ interface RunHandle {
   timer: ReturnType<typeof setTimeout> | null;
   stepKey: string | null;
   metricsAt: number;
+  /** 同一执行分段内已经出现过的代码/产物指纹,用于阻断无进展振荡 */
+  progressCounts: Map<string, number>;
+  /** 同一原子步骤内重复调用同名工具的次数 */
+  toolRepeat: { stepKey: string; name: string; count: number } | null;
 }
 
 const handles = new Map<string, RunHandle>();
 const MAX_TRANSIENT_RETRIES = 1;
+const MAX_IDENTICAL_TOOL_CALLS_PER_STEP = 3;
+const ADAPTIVE_BUDGET = process.env.ATOMS_ADAPTIVE_BUDGET !== "0";
 const RETRY_BASE_MS = Math.max(1, Number(process.env.ATOMS_LLM_RETRY_BASE_MS ?? 600));
 
 function handleFor(runId: string): RunHandle {
   let handle = handles.get(runId);
   if (!handle || handle.controller.signal.aborted) {
     if (handle?.timer) clearTimeout(handle.timer);
-    handle = { controller: new AbortController(), timer: null, stepKey: null, metricsAt: 0 };
+    handle = {
+      controller: new AbortController(),
+      timer: null,
+      stepKey: null,
+      metricsAt: 0,
+      progressCounts: new Map(),
+      toolRepeat: null,
+    };
     handles.set(runId, handle);
   }
   return handle;
@@ -222,14 +236,57 @@ export function terminateRun(
   return updated;
 }
 
+type AdaptiveBudgetKey = "maxSteps" | "maxLlmCalls" | "maxTokens";
+
+/** 固定额度只是执行窗口:按当前需求扩展到至少 requiredTotal,历史累计消耗保持不变。 */
+function extendBudget(run: Run, key: AdaptiveBudgetKey, requiredTotal: number): Run {
+  const policy = parseRunBudgetPolicy(run);
+  const previous = Math.max(0, policy[key]);
+  const growth = Math.max(1, Math.ceil(Math.max(previous, 1) * 0.25));
+  policy[key] = Math.max(requiredTotal, previous + growth);
+  const updated = updateRun(run.id, { policy_json: JSON.stringify(policy) });
+  if (!updated) throw new Error("运行不存在");
+  publishRunMetrics(run.id, true);
+  return updated;
+}
+
+/**
+ * 编码/返工/质检允许持续迭代,但同一状态再次产生完全相同的代码与产物即视为无进展。
+ * 指纹只保存在当前执行分段内;人工或进程恢复后仍可依据新反馈继续。
+ */
+export function assertStepProgress(
+  run: Run,
+  result: { files?: { path: string; content: string }[]; artifact?: { content: string } },
+  currentFiles: { path: string; content: string }[]
+): void {
+  if (run.state !== "coding" && run.state !== "fixing" && run.state !== "reviewing") return;
+  const hash = createHash("sha256").update(run.state);
+  const files = [...(result.files ?? currentFiles)].sort((a, b) => a.path.localeCompare(b.path));
+  for (const file of files) hash.update("\0").update(file.path).update("\0").update(file.content);
+  if (result.artifact) hash.update("\0artifact\0").update(result.artifact.content);
+  const fingerprint = hash.digest("hex");
+  const handle = handleFor(run.id);
+  const count = (handle.progressCounts.get(fingerprint) ?? 0) + 1;
+  handle.progressCounts.set(fingerprint, count);
+  if (count < 2) return;
+  const detail = `检测到无实质进展循环:${run.state} 的相同代码与产物重复出现,已停止自动续跑`;
+  terminateRun(run.id, "no_progress", detail);
+  throw new RunTerminationError(run.id, "no_progress", detail);
+}
+
 export function beforeStep(run: Run, role: AgentRole): RunStepRecord {
-  const fresh = assertRunActive(run.id);
+  let fresh = assertRunActive(run.id);
   registerRun(run.id);
-  const policy = parseRunBudgetPolicy(fresh);
+  let policy = parseRunBudgetPolicy(fresh);
   if ((fresh.step_count ?? 0) >= policy.maxSteps) {
-    const detail = `步骤预算已达上限(${policy.maxSteps}),任务终止`;
-    terminateRun(run.id, "budget_steps", detail);
-    throw new RunTerminationError(run.id, "budget_steps", detail);
+    if (ADAPTIVE_BUDGET) {
+      fresh = extendBudget(fresh, "maxSteps", (fresh.step_count ?? 0) + 1);
+      policy = parseRunBudgetPolicy(fresh);
+    } else {
+      const detail = `步骤预算已达上限(${policy.maxSteps}),任务终止`;
+      terminateRun(run.id, "budget_steps", detail);
+      throw new RunTerminationError(run.id, "budget_steps", detail);
+    }
   }
   const step = startRunStep(fresh, role);
   handleFor(run.id).stepKey = step.step_key;
@@ -237,15 +294,25 @@ export function beforeStep(run: Run, role: AgentRole): RunStepRecord {
   return step;
 }
 
-export function beforeToolCall(runId: string, _name: string): void {
+export function beforeToolCall(runId: string, name: string): void {
   const run = assertRunActive(runId);
   const policy = parseRunBudgetPolicy(run);
+  const stepKey = currentStepKey(runId);
+  const handle = handleFor(runId);
+  const previous = handle.toolRepeat;
+  const count = previous?.stepKey === stepKey && previous.name === name ? previous.count + 1 : 1;
+  handle.toolRepeat = { stepKey, name, count };
+  if (count > MAX_IDENTICAL_TOOL_CALLS_PER_STEP) {
+    const detail = `检测到工具死循环:${name} 在同一原子步骤内连续调用 ${count} 次,任务停止`;
+    terminateRun(runId, "tool_loop", detail);
+    throw new RunTerminationError(runId, "tool_loop", detail);
+  }
   if ((run.tool_call_count ?? 0) >= policy.maxToolCalls) {
     const detail = `工具调用预算已达上限(${policy.maxToolCalls}),任务终止`;
     terminateRun(runId, "budget_tool_calls", detail);
     throw new RunTerminationError(runId, "budget_tool_calls", detail);
   }
-  incrementToolCall(runId, currentStepKey(runId));
+  incrementToolCall(runId, stepKey);
   publishRunMetrics(runId);
 }
 
@@ -279,11 +346,16 @@ async function callGovernedLlmOnce(
   registerRun(runId);
   const config = getActiveLlm();
   if (!config) throw new Error("LLM 未配置");
-  const policy = parseRunBudgetPolicy(run);
+  let policy = parseRunBudgetPolicy(run);
   if ((run.llm_call_count ?? 0) >= policy.maxLlmCalls) {
-    const detail = `LLM 调用预算已达上限(${policy.maxLlmCalls}),任务终止`;
-    terminateRun(runId, "budget_llm_calls", detail);
-    throw new RunTerminationError(runId, "budget_llm_calls", detail);
+    if (ADAPTIVE_BUDGET) {
+      run = extendBudget(run, "maxLlmCalls", (run.llm_call_count ?? 0) + 1);
+      policy = parseRunBudgetPolicy(run);
+    } else {
+      const detail = `LLM 调用预算已达上限(${policy.maxLlmCalls}),任务终止`;
+      terminateRun(runId, "budget_llm_calls", detail);
+      throw new RunTerminationError(runId, "budget_llm_calls", detail);
+    }
   }
 
   const inputReservation = estimateMessagesTokens(messages);
@@ -291,9 +363,16 @@ async function callGovernedLlmOnce(
     ? Math.max(1024, Number(process.env.ATOMS_THINKING_BUDGET_TOKENS ?? 1024))
     : 0;
   const alreadyReserved = getReservedTokens(runId);
-  const available = policy.maxTokens - (run.total_tokens ?? 0) - alreadyReserved;
   const requestedOutput = Math.max(1, opts.maxTokens ?? 2000);
-  const allowedOutput = Math.floor(available - inputReservation - thinkingReservation);
+  let available = policy.maxTokens - (run.total_tokens ?? 0) - alreadyReserved;
+  let allowedOutput = Math.floor(available - inputReservation - thinkingReservation);
+  if (allowedOutput < requestedOutput && ADAPTIVE_BUDGET) {
+    const requiredTotal = (run.total_tokens ?? 0) + alreadyReserved + inputReservation + thinkingReservation + requestedOutput;
+    run = extendBudget(run, "maxTokens", requiredTotal);
+    policy = parseRunBudgetPolicy(run);
+    available = policy.maxTokens - (run.total_tokens ?? 0) - alreadyReserved;
+    allowedOutput = Math.floor(available - inputReservation - thinkingReservation);
+  }
   if (allowedOutput <= 0) {
     const detail = `Token 预算已达上限(${policy.maxTokens}),任务终止`;
     terminateRun(runId, "budget_tokens", detail);
@@ -322,7 +401,7 @@ async function callGovernedLlmOnce(
       latencyMs: result.latencyMs,
     });
     run = assertRunActive(runId);
-    if ((run.total_tokens ?? 0) >= policy.maxTokens) {
+    if (!ADAPTIVE_BUDGET && (run.total_tokens ?? 0) >= policy.maxTokens) {
       const detail = `Token 消耗已达上限(${run.total_tokens}/${policy.maxTokens}),任务终止`;
       terminateRun(runId, "budget_tokens", detail);
       throw new RunTerminationError(runId, "budget_tokens", detail);
