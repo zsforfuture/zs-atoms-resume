@@ -47,3 +47,39 @@ body {
   color: #6366f1;
   animation: pulse-dot 0.9s ease-in-out infinite;
 }
+
+/* ── 首页 Hero:氛围光斑 / 网点背景 / 渐变文字 ── */
+.hero-aurora {
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(72px);
+  pointer-events: none;
+}
+@keyframes drift-a {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  50% { transform: translate(42px, 26px) scale(1.1); }
+}
+@keyframes drift-b {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  50% { transform: translate(-38px, -22px) scale(1.06); }
+}
+.drift-a { animation: drift-a 12s ease-in-out infinite; }
+.drift-b { animation: drift-b 14s ease-in-out infinite; }
+
+.hero-dot-bg {
+  background-image: radial-gradient(circle, rgba(99, 102, 241, 0.12) 1px, transparent 1px);
+  background-size: 26px 26px;
+  -webkit-mask-image: radial-gradient(ellipse 72% 62% at 50% 28%, black, transparent 78%);
+  mask-image: radial-gradient(ellipse 72% 62% at 50% 28%, black, transparent 78%);
+}
+
+.gradient-text {
+  background: linear-gradient(100deg, #6366f1, #a855f7 55%, #ec4899);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drift-a, .drift-b { animation: none; }
+}

@@ -162,9 +162,9 @@ export default function Sidebar({
 
         <button
           onClick={() => setPanel("auto")}
-          className="group flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-ink-700 transition hover:bg-ink-100"
+          className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm text-ink-700 transition hover:bg-ink-100"
         >
-          <span className="text-base">⏱️</span>
+          <span className="flex h-7 w-7 flex-none items-center justify-center rounded-lg bg-ink-100 text-sm transition group-hover:bg-white">⏱️</span>
           <span>自动任务</span>
           {autoTaskCount > 0 && (
             <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-600">{autoTaskCount} 运行中</span>
@@ -174,9 +174,9 @@ export default function Sidebar({
 
         <button
           onClick={() => setPanel("skills")}
-          className="group flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-ink-700 transition hover:bg-ink-100"
+          className="group flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm text-ink-700 transition hover:bg-ink-100"
         >
-          <span className="text-base">🧩</span>
+          <span className="flex h-7 w-7 flex-none items-center justify-center rounded-lg bg-ink-100 text-sm transition group-hover:bg-white">🧩</span>
           <span>Skills</span>
           {skillCount > 0 && (
             <span className="rounded-full bg-brand-100 px-2 py-0.5 text-[10px] font-semibold text-brand-700">{skillCount} 个</span>
@@ -299,29 +299,37 @@ export default function Sidebar({
             );
           })}
 
-          {/* 未分组 */}
-          <section>
-            <div className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-ink-700">
-              <span className="w-3 flex-none" />
-              <span>未分组</span>
-              <span className="text-xs font-normal text-ink-300">{ungrouped.length}</span>
+          {/* 未分组:与分组头同构,支持折叠,排版对齐 */}
+          <section className="mb-1">
+            <div className="group relative flex items-center gap-1 rounded-lg px-1.5 py-1.5 transition hover:bg-ink-100/70">
+              <button
+                onClick={() => toggleCollapse("__ungrouped")}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-semibold text-ink-900"
+              >
+                <span className="w-3 flex-none text-xs text-ink-500">{collapsed.has("__ungrouped") ? "▶" : "▼"}</span>
+                <span className="truncate">未分组</span>
+                <span className="flex-none text-xs font-normal text-ink-300">{ungrouped.length}</span>
+              </button>
             </div>
-            <ul className="ml-3 border-l border-ink-100 pl-1.5">
-              {ungrouped.map((project) => (
-                <ProjectRow
-                  key={project.id}
-                  project={project}
-                  menuOpen={menu?.kind === "project" && menu.id === project.id}
-                  onToggleMenu={() =>
-                    setMenu(menu?.kind === "project" && menu.id === project.id ? null : { kind: "project", id: project.id })
-                  }
-                  onMove={(groupId) => moveProject(project, groupId)}
-                  onDelete={() => removeProject(project)}
-                  groups={groups}
-                  onCloseMenu={() => setMenu(null)}
-                />
-              ))}
-            </ul>
+            {!collapsed.has("__ungrouped") && (
+              <ul className="ml-3 border-l border-ink-100 pl-1.5">
+                {ungrouped.map((project) => (
+                  <ProjectRow
+                    key={project.id}
+                    project={project}
+                    menuOpen={menu?.kind === "project" && menu.id === project.id}
+                    onToggleMenu={() =>
+                      setMenu(menu?.kind === "project" && menu.id === project.id ? null : { kind: "project", id: project.id })
+                    }
+                    onMove={(groupId) => moveProject(project, groupId)}
+                    onDelete={() => removeProject(project)}
+                    groups={groups}
+                    onCloseMenu={() => setMenu(null)}
+                  />
+                ))}
+                {ungrouped.length === 0 && <li className="px-2.5 py-1 text-xs text-ink-300">暂无任务</li>}
+              </ul>
+            )}
           </section>
 
           {projects.length === 0 && (
