@@ -22,10 +22,13 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: 构建(next build 在 GitHub 环境执行,服务器不吃内存)
+      - name: 构建并打包生产依赖(服务器只解压,不执行 npm ci)
         run: |
           npm ci
           npm run build
+          npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+          tar -czf "$RUNNER_TEMP/atoms-release.tar.gz" \
+            .next public package.json package-lock.json node_modules
 
       - name: 配置 OpenSSH 部署密钥
         env:
@@ -49,25 +52,28 @@ jobs:
           ssh -F "$RUNNER_TEMP/atoms_ssh_config" atoms-deploy 'bash -s' <<'REMOTE'
           export PATH="$PATH:/usr/local/bin"
           (pm2 describe atoms-demo >/dev/null 2>&1 && pm2 stop atoms-demo) || true
-          rm -rf /opt/atoms/.next
+          rm -rf /opt/atoms/.next /opt/atoms/node_modules
+          rm -f /opt/atoms/atoms-release.tar.gz
           REMOTE
 
-      - name: 通过 OpenSSH 上传构建产物到服务器
+      - name: 通过 OpenSSH 上传构建产物与生产依赖
         run: |
-          scp -F "$RUNNER_TEMP/atoms_ssh_config" -r \
-            .next public package.json package-lock.json \
-            atoms-deploy:/opt/atoms/
+          scp -F "$RUNNER_TEMP/atoms_ssh_config" \
+            "$RUNNER_TEMP/atoms-release.tar.gz" \
+            atoms-deploy:/opt/atoms/atoms-release.tar.gz
 
-      - name: 服务器安装生产依赖并重启 PM2
+      - name: 服务器解压生产产物并重启 PM2
         run: |
           ssh -F "$RUNNER_TEMP/atoms_ssh_config" atoms-deploy 'bash -s' <<'REMOTE'
+          set -e
           export PATH="$PATH:/usr/local/bin"
           cd /opt/atoms
-          npm ci --omit=dev && \
-          (pm2 describe atoms-demo >/dev/null 2>&1 && pm2 stop atoms-demo || true) && \
-          (command -v fuser >/dev/null 2>&1 && fuser -k -TERM 3000/tcp 2>/dev/null || true) && \
-          sleep 1 && \
+          tar -xzf atoms-release.tar.gz
+          rm -f atoms-release.tar.gz
+          (pm2 describe atoms-demo >/dev/null 2>&1 && pm2 stop atoms-demo || true)
+          (command -v fuser >/dev/null 2>&1 && fuser -k -TERM 3000/tcp 2>/dev/null || true)
+          sleep 1
           (pm2 describe atoms-demo >/dev/null 2>&1 && pm2 start atoms-demo --update-env || \
-           pm2 start npm --name atoms-demo -- start) && \
+           pm2 start npm --name atoms-demo -- start)
           pm2 save
           REMOTE
