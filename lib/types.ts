@@ -50,6 +50,8 @@ export type RunTerminationCode =
   | "budget_tokens"
   | "budget_llm_calls"
   | "budget_tool_calls"
+  | "tool_loop"
+  | "no_progress"
   | "run_timeout"
   | "user_cancelled"
   | "execution_error";
@@ -212,6 +214,8 @@ export interface AppVersion {
   summary: string | null;
   files_snapshot: string;
   created_at: string;
+  /** 列表响应元数据:快照内文件数;files_snapshot 全文仅在按版本读取时返回 */
+  file_count?: number;
 }
 
 export interface Project {

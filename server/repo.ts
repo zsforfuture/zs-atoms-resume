@@ -824,6 +824,28 @@ export function getAppVersion(id: string): AppVersion | undefined {
   return getDb().prepare(`SELECT * FROM app_versions WHERE id = ?`).get(id) as AppVersion | undefined;
 }
 
+/** 列表展示用轻量元数据:剥离 files_snapshot 全文(避免 SSR 携带全部历史文件),补充文件数 */
+export function toVersionMeta(version: AppVersion): AppVersion {
+  const snapshot = JSON.parse(version.files_snapshot || "[]") as unknown;
+  return {
+    ...version,
+    files_snapshot: "",
+    file_count: Array.isArray(snapshot) ? snapshot.length : 0,
+  };
+}
+
+/** 按版本读取文件全集(浏览历史版本用):解析快照 JSON,结构不符返回空数组 */
+export function readAppVersionFiles(versionId: string): AppFile[] {
+  const version = getAppVersion(versionId);
+  if (!version) return [];
+  try {
+    const snapshot = JSON.parse(version.files_snapshot || "[]") as unknown;
+    return Array.isArray(snapshot) ? (snapshot as AppFile[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * 回退项目产物到指定版本快照:
  * - 存在 active run 或项目正在构建时拒绝(run 持有 app_files 所有权,防竞态);

@@ -16,15 +16,18 @@ const SAVE_DEBOUNCE_MS = 600;
 /**
  * 代码编辑器:Monaco 高亮渲染 + 防抖自动保存 + ⌘/Ctrl+S 立即保存。
  * CDN loader 失败(离线)时回退为 textarea,编辑与保存能力保留。
+ * readOnly 用于浏览历史版本:禁用输入与防抖保存,顶部显示「只读」徽标。
  */
 export default function CodeEditor({
   path,
   content,
   onSave,
+  readOnly = false,
 }: {
   path: string;
   content: string;
   onSave: (path: string, content: string) => Promise<void>;
+  readOnly?: boolean;
 }) {
   const [draft, setDraft] = useState(content);
   const [saveState, setSaveState] = useState<SaveState>("clean");
@@ -48,14 +51,15 @@ export default function CodeEditor({
     setSaveState("clean");
   }, [path]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 卸载时冲刷未保存内容(防抖窗口内的最后一次输入)
+  // 卸载时冲刷未保存内容(防抖窗口内的最后一次输入);只读模式无编辑,直接跳过
   useEffect(() => {
     return () => {
+      if (readOnly) return;
       if (timerRef.current) clearTimeout(timerRef.current);
       if (draftRef.current !== content) void onSave(path, draftRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path]);
+  }, [path, readOnly]);
 
   const doSave = async (value: string) => {
     setSaveState("saving");
@@ -103,9 +107,10 @@ export default function CodeEditor({
     value: draft,
     language: monacoLanguage(path),
     theme: "vs-dark",
-    onChange: handleChange,
+    onChange: readOnly ? undefined : handleChange,
     onMount: onMount as EditorProps["onMount"],
     options: {
+      readOnly,
       fontSize: 12,
       minimap: { enabled: false },
       scrollBeyondLastLine: false,
@@ -123,7 +128,11 @@ export default function CodeEditor({
           {path}
         </span>
         <span className="ml-auto flex-none">
-          <SaveBadge state={saveState} fallback={monacoFailed} />
+          {readOnly ? (
+            <span className="rounded-full bg-slate-700/50 px-2 py-0.5 text-[10px] text-slate-400">只读 · 历史版本</span>
+          ) : (
+            <SaveBadge state={saveState} fallback={monacoFailed} />
+          )}
         </span>
       </div>
       <div className="min-h-0 flex-1" onKeyDownCapture={handleKeyDown}>
@@ -131,6 +140,7 @@ export default function CodeEditor({
           <textarea
             value={draft}
             onChange={(e) => handleChange(e.target.value)}
+            readOnly={readOnly}
             className="h-full w-full resize-none bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200 outline-none"
             spellCheck={false}
           />

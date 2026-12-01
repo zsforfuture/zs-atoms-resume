@@ -10,6 +10,7 @@ import {
   listMessages,
   listRuns,
   listRunSteps,
+  toVersionMeta,
 } from "@/server/repo";
 import { recoverStaleRuns } from "@/server/agents/machine/runner";
 import Workspace from "@/components/Workspace";
@@ -30,7 +31,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
     messages: listMessages(id),
     artifacts: listArtifacts(id),
     files: listAppFiles(id),
-    versions: listAppVersions(id),
+    versions: listAppVersions(id).map(toVersionMeta),
     activeRun,
     runs,
     run: selectedRun,

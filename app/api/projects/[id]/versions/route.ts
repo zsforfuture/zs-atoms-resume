@@ -1,14 +1,14 @@
 import { NextResponse } from "next/server";
-import { getActiveRun, getProject, listAppVersions, saveAppVersion } from "@/server/repo";
+import { getActiveRun, getProject, listAppVersions, saveAppVersion, toVersionMeta } from "@/server/repo";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** 版本列表(项目级历史快照,支撑查看/手动保存/回退;与 run 内检查点机制分表独立) */
+/** 版本列表(元数据,不含文件全文;文件经 GET /versions/[vid] 按需读取) */
 export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   if (!getProject(id)) return NextResponse.json({ error: "项目不存在" }, { status: 404 });
-  return NextResponse.json({ versions: listAppVersions(id) });
+  return NextResponse.json({ versions: listAppVersions(id).map(toVersionMeta) });
 }
 
 /** 手动保存当前版本快照;构建中拒绝(文件所有权在 run,防竞态) */
@@ -24,5 +24,5 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!title) return NextResponse.json({ error: "缺少版本标题" }, { status: 400 });
   if (title.length > 80) return NextResponse.json({ error: "版本标题最长 80 字" }, { status: 400 });
   const version = saveAppVersion(id, { title });
-  return NextResponse.json({ version, versions: listAppVersions(id) });
+  return NextResponse.json({ version: toVersionMeta(version), versions: listAppVersions(id).map(toVersionMeta) });
 }

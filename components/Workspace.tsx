@@ -22,7 +22,7 @@ import type {
 import { AGENTS } from "@/lib/types";
 import ArtifactCard from "./ArtifactCard";
 import BuildProgress from "./BuildProgress";
-import PreviewPane from "./PreviewPane";
+import PreviewPane, { type HistoryView } from "./PreviewPane";
 import ModelPicker from "./ModelPicker";
 import RunReport from "./RunReport";
 import VersionHistory from "./VersionHistory";
@@ -96,6 +96,8 @@ export default function Workspace({
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  /** 历史版本浏览:点击版本历史进入,右栏只读展示该版本文件与预览 */
+  const [historyView, setHistoryView] = useState<HistoryView | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const gateRef = useRef<HTMLDivElement>(null);
 
@@ -574,6 +576,25 @@ export default function Workspace({
     }
   }
 
+  /** 点击版本历史:按需拉取该版本文件快照,进入右栏只读浏览 */
+  async function browseVersion(version: AppVersion) {
+    setError("");
+    try {
+      const res = await fetch(`/api/projects/${project.id}/versions/${version.id}`, { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "读取版本失败");
+      setHistoryView({
+        versionId: version.id,
+        title: version.title,
+        summary: version.summary ?? null,
+        createdAt: version.created_at,
+        files: data.files as AppFile[],
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "读取版本失败");
+    }
+  }
+
   return (
     <div className="flex h-screen flex-col bg-ink-100/50">
       <header className="flex items-center gap-3 border-b border-ink-300/30 bg-white px-4 py-3">
@@ -654,7 +675,7 @@ export default function Workspace({
               projectId={project.id}
               versions={initialVersions}
               building={status === "building"}
-              onRestored={setFiles}
+              onBrowse={(version) => void browseVersion(version)}
             />
           </div>
           <div ref={scrollRef} className="thin-scroll flex-1 space-y-3 overflow-y-auto pr-1">
@@ -911,6 +932,13 @@ export default function Workspace({
               currentAgent={currentAgent}
               slug={project.slug}
               projectId={project.id}
+              historyView={historyView}
+              onExitHistory={() => setHistoryView(null)}
+              onRestored={(restored) => {
+                setFiles(restored);
+                setHistoryView(null);
+                refreshWorkspace();
+              }}
               onFilesChange={setFiles}
               onRefresh={refreshWorkspace}
             />
