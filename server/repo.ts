@@ -23,6 +23,9 @@ import type {
   TokenUsage,
   UsageSource,
   TaskGroup,
+  EngineerTask,
+  EngineerTaskBatch,
+  EngineerTaskKind,
 } from "@/lib/types";
 import { defaultRunBudgetPolicy } from "@/lib/types";
 import { buildHandoffPacket } from "./agents/context";
@@ -189,6 +192,13 @@ export function getRunStep(stepKey: string): RunStepRecord | undefined {
   return getDb().prepare(`SELECT * FROM run_steps WHERE step_key = ?`).get(stepKey) as RunStepRecord | undefined;
 }
 
+/** 同一状态可因 QA 返工再次进入;已提交的历史轮次必须跳过,而不是当成执行错误。 */
+export function nextExecutableRunAttempt(run: Run): number {
+  let attempt = run.attempt + 1;
+  while (getRunStep(`${run.id}:${run.state}:${attempt}`)?.status === "done") attempt += 1;
+  return attempt;
+}
+
 export function listRunSteps(runId: string): RunStepRecord[] {
   return getDb()
     .prepare(`SELECT * FROM run_steps WHERE run_id = ? ORDER BY started_at ASC, rowid ASC`)
@@ -232,6 +242,215 @@ export function updateRunStep(
     .prepare(`UPDATE run_steps SET ${sets} WHERE step_key = ?`)
     .run(...(fields.map((f) => (patch as Record<string, unknown>)[f]) as (string | number | null)[]), stepKey);
   return getRunStep(stepKey);
+}
+
+// ---------- Eva 需求级任务:公开状态与私有代码快照分离 ----------
+
+export interface EngineerTaskDraft {
+  id: string;
+  kind: EngineerTaskKind;
+  title: string;
+  goal: string;
+  targetFiles: string[];
+  dependsOn: string[];
+  acceptance: string[];
+}
+
+type EngineerTaskRow = Omit<EngineerTask, "target_files" | "depends_on" | "acceptance"> & {
+  target_files: string;
+  depends_on: string;
+  acceptance: string;
+};
+
+type EngineerTaskBatchRow = Omit<EngineerTaskBatch, "tasks"> & { base_files: string };
+
+function toEngineerTask(row: EngineerTaskRow): EngineerTask {
+  return {
+    id: row.id,
+    batch_id: row.batch_id,
+    run_id: row.run_id,
+    position: row.position,
+    kind: row.kind,
+    title: row.title,
+    goal: row.goal,
+    target_files: JSON.parse(row.target_files) as string[],
+    depends_on: JSON.parse(row.depends_on) as string[],
+    acceptance: JSON.parse(row.acceptance) as string[],
+    status: row.status,
+    error: row.error,
+    started_at: row.started_at,
+    ended_at: row.ended_at,
+  };
+}
+
+function toEngineerTaskBatch(row: EngineerTaskBatchRow): EngineerTaskBatch {
+  const tasks = getDb()
+    .prepare(`SELECT * FROM engineer_tasks WHERE batch_id = ? ORDER BY position ASC`)
+    .all(row.id) as unknown as EngineerTaskRow[];
+  return {
+    id: row.id,
+    run_id: row.run_id,
+    state: row.state,
+    status: row.status,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    finished_at: row.finished_at,
+    tasks: tasks.map(toEngineerTask),
+  };
+}
+
+export function getEngineerTaskBatch(id: string): EngineerTaskBatch | undefined {
+  const row = getDb().prepare(`SELECT * FROM engineer_task_batches WHERE id = ?`).get(id) as unknown as
+    | EngineerTaskBatchRow
+    | undefined;
+  return row ? toEngineerTaskBatch(row) : undefined;
+}
+
+export function getActiveEngineerTaskBatch(runId: string): EngineerTaskBatch | undefined {
+  const row = getDb()
+    .prepare(`SELECT * FROM engineer_task_batches WHERE run_id = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1`)
+    .get(runId) as unknown as EngineerTaskBatchRow | undefined;
+  return row ? toEngineerTaskBatch(row) : undefined;
+}
+
+export function listEngineerTaskBatches(runId: string): EngineerTaskBatch[] {
+  const rows = getDb()
+    .prepare(`SELECT * FROM engineer_task_batches WHERE run_id = ? ORDER BY created_at ASC, rowid ASC`)
+    .all(runId) as unknown as EngineerTaskBatchRow[];
+  return rows.map(toEngineerTaskBatch);
+}
+
+export function createEngineerTaskBatch(input: {
+  runId: string;
+  state: "coding" | "fixing";
+  baseFiles: { path: string; content: string }[];
+  tasks: EngineerTaskDraft[];
+}): EngineerTaskBatch {
+  const db = getDb();
+  const id = uid();
+  const ts = now();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `INSERT INTO engineer_task_batches (id, run_id, state, status, base_files, created_at, updated_at)
+       VALUES (?, ?, ?, 'active', ?, ?, ?)`
+    ).run(id, input.runId, input.state, JSON.stringify(input.baseFiles), ts, ts);
+    const insert = db.prepare(
+      `INSERT INTO engineer_tasks
+       (id, batch_id, run_id, position, kind, title, goal, target_files, depends_on, acceptance, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
+    );
+    input.tasks.forEach((task, index) => {
+      insert.run(
+        task.id,
+        id,
+        input.runId,
+        index,
+        task.kind,
+        task.title,
+        task.goal,
+        JSON.stringify(task.targetFiles),
+        JSON.stringify(task.dependsOn),
+        JSON.stringify(task.acceptance)
+      );
+    });
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return getEngineerTaskBatch(id)!;
+}
+
+function touchEngineerTaskBatch(batchId: string): void {
+  getDb().prepare(`UPDATE engineer_task_batches SET updated_at = ? WHERE id = ?`).run(now(), batchId);
+}
+
+export function startEngineerTask(batchId: string, taskId: string): EngineerTaskBatch {
+  const db = getDb();
+  const ts = now();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `UPDATE engineer_tasks SET status = 'running', output_files = NULL, error = NULL, started_at = ?, ended_at = NULL
+       WHERE batch_id = ? AND id = ?`
+    ).run(ts, batchId, taskId);
+    touchEngineerTaskBatch(batchId);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return getEngineerTaskBatch(batchId)!;
+}
+
+export function completeEngineerTask(
+  batchId: string,
+  taskId: string,
+  outputFiles: { path: string; content: string }[]
+): EngineerTaskBatch {
+  const db = getDb();
+  const ts = now();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `UPDATE engineer_tasks SET status = 'done', output_files = ?, error = NULL, ended_at = ?
+       WHERE batch_id = ? AND id = ?`
+    ).run(JSON.stringify(outputFiles), ts, batchId, taskId);
+    touchEngineerTaskBatch(batchId);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return getEngineerTaskBatch(batchId)!;
+}
+
+export function failEngineerTask(batchId: string, taskId: string, error: string): EngineerTaskBatch {
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `UPDATE engineer_tasks SET status = 'error', error = ?, ended_at = ? WHERE batch_id = ? AND id = ?`
+    ).run(error, now(), batchId, taskId);
+    touchEngineerTaskBatch(batchId);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return getEngineerTaskBatch(batchId)!;
+}
+
+export function abortActiveEngineerTaskBatch(runId: string): EngineerTaskBatch | undefined {
+  const active = getActiveEngineerTaskBatch(runId);
+  if (!active) return undefined;
+  const ts = now();
+  getDb()
+    .prepare(`UPDATE engineer_task_batches SET status = 'aborted', updated_at = ?, finished_at = ? WHERE id = ? AND status = 'active'`)
+    .run(ts, ts, active.id);
+  return getEngineerTaskBatch(active.id);
+}
+
+/** 仅供执行器恢复使用;API 始终通过上面的公开 DTO 查询,避免泄露 output_files/base_files。 */
+export function getEngineerTaskWorkspace(batchId: string): {
+  baseFiles: { path: string; content: string }[];
+  completed: { taskId: string; files: { path: string; content: string }[] }[];
+} {
+  const batch = getDb().prepare(`SELECT base_files FROM engineer_task_batches WHERE id = ?`).get(batchId) as
+    | { base_files: string }
+    | undefined;
+  if (!batch) throw new Error("工程师任务批次不存在");
+  const rows = getDb()
+    .prepare(`SELECT id, output_files FROM engineer_tasks WHERE batch_id = ? AND status = 'done' ORDER BY position ASC`)
+    .all(batchId) as { id: string; output_files: string | null }[];
+  return {
+    baseFiles: JSON.parse(batch.base_files) as { path: string; content: string }[],
+    completed: rows.map((row) => ({
+      taskId: row.id,
+      files: JSON.parse(row.output_files ?? "[]") as { path: string; content: string }[],
+    })),
+  };
 }
 
 export function incrementToolCall(runId: string, stepKey: string): void {
@@ -408,6 +627,8 @@ export interface CommitStepSuccessInput {
   artifact?: { type: ArtifactType; title: string; content: string };
   /** 工程师返回完整文件集;提交时替换,确保删除操作也可恢复 */
   files?: { path: string; content: string }[];
+  /** 工程师任务批次与最终文件在同一事务完成;其它角色为空。 */
+  engineerBatchId?: string;
   /** 总管(planning)判定的影响范围,随 handoff 落 run.context_json */
   scope?: RunScope | null;
   messages: { role: Message["role"]; content: string; agentRole?: string | null }[];
@@ -477,6 +698,18 @@ export function commitStepSuccess(input: CommitStepSuccessInput): CommittedStep 
       saveAppFiles(current.project_id, input.files);
       // 同步本项目独立工作区(磁盘镜像),仅覆盖当前项目目录,项目之间互不影响
       syncWorkspace(project.slug, input.files);
+    }
+
+    if (input.engineerBatchId) {
+      const batch = db.prepare(`SELECT id, status FROM engineer_task_batches WHERE id = ? AND run_id = ?`).get(
+        input.engineerBatchId,
+        current.id
+      ) as { id: string; status: string } | undefined;
+      if (!batch || batch.status !== "active") throw new Error("工程师任务批次不在可提交状态");
+      const ts = now();
+      db.prepare(
+        `UPDATE engineer_task_batches SET status = 'done', updated_at = ?, finished_at = ? WHERE id = ?`
+      ).run(ts, ts, batch.id);
     }
 
     messages = input.messages.map((message) =>

@@ -120,6 +120,39 @@ export interface RunStepRecord {
   ended_at: string | null;
 }
 
+export type EngineerTaskStatus = "pending" | "running" | "done" | "error";
+export type EngineerTaskKind = "implementation" | "integration";
+export type EngineerTaskBatchStatus = "active" | "done" | "aborted";
+
+/** Eva 需求级实现任务;代码快照仅保存在服务端,公开 DTO 不携带文件正文。 */
+export interface EngineerTask {
+  id: string;
+  batch_id: string;
+  run_id: string;
+  position: number;
+  kind: EngineerTaskKind;
+  title: string;
+  goal: string;
+  target_files: string[];
+  depends_on: string[];
+  acceptance: string[];
+  status: EngineerTaskStatus;
+  error: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export interface EngineerTaskBatch {
+  id: string;
+  run_id: string;
+  state: "coding" | "fixing";
+  status: EngineerTaskBatchStatus;
+  tasks: EngineerTask[];
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
 export type LlmCallStatus = "running" | "done" | "error" | "aborted" | "interrupted";
 
 export interface LlmCallRecord {
@@ -171,8 +204,8 @@ export function defaultRunBudgetPolicy(): RunBudgetPolicy {
     maxSteps: Number(process.env.ATOMS_MAX_RUN_STEPS ?? 40),
     maxLlmCalls: Number(process.env.ATOMS_MAX_LLM_CALLS ?? 60),
     maxTokens: Number(process.env.ATOMS_MAX_RUN_TOKENS ?? 300_000),
-    maxToolCalls: Number(process.env.ATOMS_MAX_TOOL_CALLS ?? 50),
-    maxRuntimeMs: Number(process.env.ATOMS_MAX_RUN_TIME_MS ?? 900_000),
+    maxToolCalls: Number(process.env.ATOMS_MAX_TOOL_CALLS ?? 100),
+    maxRuntimeMs: Number(process.env.ATOMS_MAX_RUN_TIME_MS ?? 3_600_000),
   };
 }
 
@@ -368,6 +401,8 @@ export type ServerEvent =
   | { kind: "resumed"; reason?: string; run?: Run }
   | { kind: "run_metrics"; run: Run }
   | { kind: "run_end"; run: Run }
+  /** Eva 任务全量快照:计划创建与每次状态迁移后发布,客户端直接按批次替换。 */
+  | { kind: "engineer_tasks"; batch: EngineerTaskBatch }
   /** 现场流(非持久化):步骤开始 → 逐 delta 推送正文/思考 → 结束(成功携带已落库 Artifact) */
   | { kind: "step_start"; id: string; runId: string; role: AgentRole; state: MachineState; attempt: number; type: ArtifactType; title: string }
   | { kind: "step_delta"; id: string; channel: "text" | "thinking"; delta: string }

@@ -139,6 +139,37 @@ CREATE TABLE IF NOT EXISTS run_steps (
   ended_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_run_steps_run ON run_steps(run_id, started_at);
+CREATE TABLE IF NOT EXISTS engineer_task_batches (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  base_files TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_engineer_batches_run ON engineer_task_batches(run_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_engineer_active_batch ON engineer_task_batches(run_id) WHERE status = 'active';
+CREATE TABLE IF NOT EXISTS engineer_tasks (
+  id TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'implementation',
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  target_files TEXT NOT NULL,
+  depends_on TEXT NOT NULL,
+  acceptance TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  output_files TEXT,
+  error TEXT,
+  started_at TEXT,
+  ended_at TEXT,
+  PRIMARY KEY (batch_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_engineer_tasks_run ON engineer_tasks(run_id, batch_id, position);
 CREATE TABLE IF NOT EXISTS llm_calls (
   id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,
@@ -262,7 +293,7 @@ function createDb(): DatabaseSync {
 const globalForDb = globalThis as unknown as { __atomsDb?: DatabaseSync; __atomsSchemaV?: number };
 
 // 修改 SCHEMA 后递增版本号:dev 热重载或进程升级时自动补齐新表(IF NOT EXISTS 幂等)
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 
 export function getDb(): DatabaseSync {
   if (!globalForDb.__atomsDb) {

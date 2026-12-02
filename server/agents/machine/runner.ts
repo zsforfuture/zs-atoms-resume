@@ -7,6 +7,7 @@ import {
   completeRun,
   createRun,
   getActiveRun,
+  getEngineerTaskBatch,
   getProject,
   getRun,
   getRunStep,
@@ -18,6 +19,7 @@ import {
   listMessages,
   listRuns,
   markInterruptedLlmCalls,
+  nextExecutableRunAttempt,
   saveAppVersion,
   setProjectStatus,
   updateRun,
@@ -44,6 +46,8 @@ import { analystExecutor } from "../executors/analyst";
 import { pmExecutor } from "../executors/pm";
 import { architectExecutor } from "../executors/architect";
 import { engineerExecutor } from "../executors/engineer";
+import { ExecError } from "../executors/helpers";
+import { LlmEmptyResponseError, LlmTransientError } from "../../llm/client";
 import { qaExecutor } from "../executors/qa";
 import { supervisorExecutor } from "./supervisor";
 import { captureCheckpoint, restoreCheckpoint } from "./checkpoint";
@@ -54,6 +58,7 @@ import {
   assertStepProgress,
   beforeStep,
   beforeToolCall,
+  pauseRunClock,
   publishRunMetrics,
   registerRun,
   releaseRun,
@@ -68,6 +73,15 @@ const MAX_RETRY = 1;
 export const GATE_TIMEOUT_MS = Number(process.env.ATOMS_GATE_TIMEOUT_MS ?? 24 * 3600 * 1000);
 const RUN_STALE_MS = Number(process.env.ATOMS_RUN_STALE_MS ?? 5 * 60 * 1000);
 const THINKING_CAP = 12_000;
+const MAX_AUTO_RECOVERIES = 2;
+const autoRecoveries = new Map<string, number>();
+
+/** 仅临时供应商故障自动续跑;代码结构、语法、人工停止和循环治理仍保持终止语义。 */
+export function isTransientExecutionError(error: unknown): boolean {
+  if (error instanceof LlmEmptyResponseError || error instanceof LlmTransientError) return true;
+  if (!(error instanceof ExecError)) return false;
+  return /(模型返回空内容|返回为空|返回空|空响应|LLM .*超时|LLM 网络错误|fetch failed|LLM HTTP (?:408|409|425|429|500|502|503|504))/i.test(error.message);
+}
 
 const EXEC_STATES = new Set<MachineState>([
   "planning",
@@ -232,6 +246,9 @@ function createStepStream(projectId: string, run: Run, role: AgentRole, stepKey:
     phase(phase) {
       emit({ kind: "step_phase", id: stepKey, phase });
     },
+    tasks(batch) {
+      emit({ kind: "engineer_tasks", batch });
+    },
     context(meta) {
       let previous: Record<string, unknown> = {};
       const raw = contextJson ?? getRunStep(stepKey)?.context_json;
@@ -389,6 +406,7 @@ function successCommitInput(
     role: executor.role,
     artifact: result.artifact,
     files: result.files,
+    engineerBatchId: result.engineerBatchId,
     messages,
     ...stream.snapshot(),
     pendingIssues,
@@ -406,6 +424,10 @@ function publishCommittedStep(
 ): void {
   const { run, step, artifact, files, messages } = committed;
   publish(run.project_id, { kind: "step_end", id: input.stepKey, ok: true, artifact, step });
+  if (input.engineerBatchId) {
+    const batch = getEngineerTaskBatch(input.engineerBatchId);
+    if (batch) publish(run.project_id, { kind: "engineer_tasks", batch });
+  }
   if (input.files) publish(run.project_id, { kind: "files", files });
   for (const message of messages) publish(run.project_id, { kind: "message", message });
   if (previous.state !== run.state) publish(run.project_id, { kind: "state", state: run.state, from: previous.state });
@@ -425,18 +447,56 @@ function publishCommittedStep(
   }
 }
 
+function recoverTransientStep(run: Run, error: unknown): boolean {
+  if (!isTransientExecutionError(error)) return false;
+  const cp = latestCheckpoint(run.id);
+  const recoveryCount = autoRecoveries.get(run.id) ?? 0;
+  if (!cp || recoveryCount >= MAX_AUTO_RECOVERIES) return false;
+
+  autoRecoveries.set(run.id, recoveryCount + 1);
+  pauseRunClock(run.id);
+  releaseRun(run.id);
+  const files = restoreCheckpoint(run, cp, {
+    runPatch: {
+      status: "active",
+      state: cp.state,
+      attempt: 0,
+      feedback: null,
+      termination_code: null,
+      termination_detail: null,
+      finished_at: null,
+      resume_count: run.resume_count + 1,
+    },
+  });
+  setProjectStatus(run.project_id, "building");
+  const resumed = resumeRunClock(run.id)!;
+  const reason = error instanceof Error ? error.message : String(error);
+  const message = addMessage(
+    run.project_id,
+    "system",
+    `检测到临时模型/网络故障,已自动从「${cp.state}」检查点恢复(第 ${recoveryCount + 1}/${MAX_AUTO_RECOVERIES} 次):${reason}`,
+    null,
+    run.id
+  );
+  publish(run.project_id, { kind: "message", message });
+  publish(run.project_id, { kind: "files", files });
+  publish(run.project_id, { kind: "resumed", reason: "临时故障自动恢复", run: resumed });
+  publishRunMetrics(run.id, true);
+  return true;
+}
+
 async function executeStep(run: Run): Promise<void> {
   const executor = STATE_EXECUTOR[run.state];
   if (!executor) return;
 
   for (;;) {
     let stream: StepStream | null = null;
-    let attempt = run.attempt + 1;
+    let attempt = nextExecutableRunAttempt(run);
     let fresh = run;
     try {
       fresh = assertRunActive(run.id);
       if (fresh.state !== run.state) return;
-      attempt = fresh.attempt + 1;
+      attempt = nextExecutableRunAttempt(fresh);
       fresh = updateRun(run.id, { attempt })!;
       publish(run.project_id, { kind: "status", status: "building", currentAgent: executor.role });
       const step = beforeStep(fresh, executor.role);
@@ -465,6 +525,7 @@ async function executeStep(run: Run): Promise<void> {
         publish(run.project_id, { kind: "retry", role: executor.role, attempt, reason });
         continue;
       }
+      if (recoverTransientStep(latest!, err)) return;
       const rollbackTarget = rollbackToPrevious(latest!, reason);
       if (!rollbackTarget) terminateRun(run.id, "execution_error", `${executor.role} 执行失败且无法回滚:${reason}`);
       return;
@@ -529,6 +590,7 @@ export function runLoop(runId: string): Promise<void> {
       if (run?.status === "active") terminateRun(runId, "execution_error", `状态机执行异常:${reason}`);
     } finally {
       releaseRun(runId);
+      autoRecoveries.delete(runId);
       loops.delete(runId);
     }
   })();

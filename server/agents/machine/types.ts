@@ -1,6 +1,7 @@
 import type {
   AgentRole,
   AppFile,
+  EngineerTaskBatch,
   Artifact,
   ArtifactType,
   MachineState,
@@ -25,6 +26,8 @@ export interface StepResult {
   qa?: { passed: boolean; failures: string[] };
   /** 工程师专用:变更后的完整文件集(由 runner 落库后转为 AppFile) */
   files?: { path: string; content: string }[];
+  /** 工程师专用:随最终文件事务标记完成的任务批次。 */
+  engineerBatchId?: string;
   /**
    * 总管(planning)专用:LLM 基于项目状态判定的续作环节。
    * 允许跳过已完成/未变更的 SOP 环节(如历史产物齐全时直接从 coding 继续)。
@@ -46,6 +49,8 @@ export interface StepStream {
   phase(phase: StepPhase): void;
   /** 记录本步实际选择的 Artifact/文件与裁剪原因 */
   context(meta: unknown): void;
+  /** 发布已持久化的 Eva 任务全量快照,不承载源码。 */
+  tasks(batch: EngineerTaskBatch): void;
   /** 成功/失败尝试共用的持久化快照 */
   snapshot(): { thinking: string; thinkingTruncated: boolean; contextJson: string | null };
   /** 失败/自纠重试:发布 step_end(!ok),由 runner 保留失败审计 */

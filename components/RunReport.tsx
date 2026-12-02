@@ -27,8 +27,8 @@ const PATCH_DEFAULT: Partial<Record<keyof RunBudgetPolicy, number>> = {
   maxSteps: 5,
   maxLlmCalls: 5,
   maxTokens: 30_000,
-  maxToolCalls: 10,
-  maxRuntimeMs: 60_000,
+  maxToolCalls: 50,
+  maxRuntimeMs: 60 * 60_000,
 };
 
 const PATCH_LABEL: Record<keyof RunBudgetPolicy, string> = {

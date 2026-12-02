@@ -53,6 +53,12 @@ test("旧库先补列再建索引,重复迁移保留历史与未知指标", asyn
     assert.ok(columns.includes("deadline_at"));
     assert.ok(columns.includes("policy_json"));
     assert.ok((db.prepare("PRAGMA table_info(projects)").all() as { name: string }[]).some((column) => column.name === "group_id"));
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[];
+    assert.ok(tables.some((table) => table.name === "engineer_task_batches"));
+    assert.ok(tables.some((table) => table.name === "engineer_tasks"));
+    const taskColumns = (db.prepare("PRAGMA table_info(engineer_tasks)").all() as { name: string }[]).map((column) => column.name);
+    assert.ok(taskColumns.includes("output_files"));
+    assert.ok(taskColumns.includes("depends_on"));
     const rows = db.prepare("SELECT * FROM runs ORDER BY run_no").all() as Record<string, unknown>[];
     assert.deepEqual(rows.map((row) => [row.id, row.run_no]), [["r2", 1], ["r1", 2]]);
     for (const row of rows) {
@@ -74,6 +80,11 @@ test("旧库先补列再建索引,重复迁移保留历史与未知指标", asyn
       ["r2", 1, null],
       ["r1", 2, null],
     ]);
+    db.prepare(
+      `INSERT INTO engineer_task_batches (id, run_id, state, status, base_files, created_at, updated_at)
+       VALUES ('batch-1', 'r1', 'coding', 'active', '[]', '2024-01-03', '2024-01-03')`
+    ).run();
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM engineer_task_batches").get()!.n, 1);
     db.close();
   } finally {
     const globalForDb = globalThis as Record<string, unknown>;
@@ -90,6 +101,8 @@ test("全新库包含 projects.group_id 且创建后可重复打开", async () =
   try {
     const db = getDb();
     assert.ok((db.prepare("PRAGMA table_info(projects)").all() as { name: string }[]).some((column) => column.name === "group_id"));
+    assert.ok((db.prepare("PRAGMA table_info(engineer_task_batches)").all() as { name: string }[]).some((column) => column.name === "base_files"));
+    assert.ok((db.prepare("PRAGMA table_info(engineer_tasks)").all() as { name: string }[]).some((column) => column.name === "acceptance"));
     db.prepare("INSERT INTO projects (id, name, prompt, slug, group_id, created_at, updated_at) VALUES ('p', 'n', 'prompt', 's', NULL, 't', 't')").run();
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM projects").get()!.n, 1);
     db.close();

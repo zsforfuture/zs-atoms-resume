@@ -1,5 +1,5 @@
 import type { MachineState, Run } from "@/lib/types";
-import { addMessage, previousCheckpoint } from "../../repo";
+import { abortActiveEngineerTaskBatch, addMessage, previousCheckpoint } from "../../repo";
 import { publish } from "../../events";
 import { restoreCheckpoint } from "./checkpoint";
 
@@ -12,6 +12,8 @@ export function rollbackToPrevious(run: Run, reason: string): MachineState | nul
   if (!cp) return null;
 
   const target = cp.state;
+  const abortedBatch = abortActiveEngineerTaskBatch(run.id);
+  if (abortedBatch) publish(run.project_id, { kind: "engineer_tasks", batch: abortedBatch });
   const files = restoreCheckpoint(run, cp, {
     truncateAfter: true,
     runPatch: {

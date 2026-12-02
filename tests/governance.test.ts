@@ -177,6 +177,13 @@ test("Token 执行额度触界:按当前输入与输出需求扩展,成功后不
   });
 });
 
+test("默认完整项目预算:60 分钟与 100 次工具调用,动态额度保持不变", () => {
+  const policy = defaultRunBudgetPolicy();
+  assert.equal(policy.maxRuntimeMs, 3_600_000);
+  assert.equal(policy.maxToolCalls, 100);
+  assert.equal(policy.maxTokens, 300_000);
+});
+
 test("持久化 deadline 触界:运行时间终止且项目不停留 building", () => {
   const { project, run } = setup();
   updateRun(run.id, { deadline_at: new Date(Date.now() - 1).toISOString() });

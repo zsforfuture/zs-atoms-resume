@@ -22,7 +22,7 @@ import { defaultRunBudgetPolicy } from "@/lib/types";
 
 /** 单进程自动任务调度;run 的持久化预算是唯一超时权威 */
 const TICK_MS = 30_000;
-const RUN_TIMEOUT_MS = 15 * 60_000;
+const RUN_TIMEOUT_MS = defaultRunBudgetPolicy().maxRuntimeMs;
 
 export function ensureAutoScheduler(): void {
   const g = globalThis as unknown as { __atomsAutoScheduler?: ReturnType<typeof setInterval> };
@@ -88,7 +88,7 @@ export async function finalizeRunningLogs(): Promise<void> {
     if (project.status === "building") {
       if (Date.now() - Date.parse(log.started_at) > RUN_TIMEOUT_MS) {
         const active = getActiveRun(project.id);
-        const detail = "自动任务执行时间已达 15 分钟上限";
+        const detail = `自动任务执行时间已达 ${Math.round(RUN_TIMEOUT_MS / 60_000)} 分钟上限`;
         if (active) terminateRun(active.id, "run_timeout", detail);
         else setProjectStatus(project.id, "error");
         updateAutoTaskLog(log.id, {
