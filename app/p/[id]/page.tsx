@@ -6,6 +6,7 @@ import {
   listAppFiles,
   listAppVersions,
   listArtifacts,
+  listEngineerTaskBatches,
   listLlmCalls,
   listMessages,
   listRuns,
@@ -37,6 +38,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
     run: selectedRun,
     steps: selectedRun ? listRunSteps(selectedRun.id) : [],
     llmCalls: selectedRun ? listLlmCalls(selectedRun.id) : [],
+    engineerTaskBatches: selectedRun ? listEngineerTaskBatches(selectedRun.id) : [],
     checkpoint: selectedRun ? latestCheckpoint(selectedRun.id) ?? null : null,
   }));
 
@@ -51,6 +53,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
       initialRuns={snapshot.runs}
       initialSteps={snapshot.steps}
       initialLlmCalls={snapshot.llmCalls}
+      initialEngineerTaskBatches={snapshot.engineerTaskBatches}
       initialCheckpoint={snapshot.checkpoint}
       initialVersions={snapshot.versions}
     />

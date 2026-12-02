@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getActiveRun, getProject, getRun, latestCheckpoint, listLlmCalls, listRuns, listRunSteps } from "@/server/repo";
+import { getActiveRun, getProject, getRun, latestCheckpoint, listEngineerTaskBatches, listLlmCalls, listRuns, listRunSteps } from "@/server/repo";
 import { resumeRun, stopRun } from "@/server/agents/machine/runner";
 import type { RunBudgetPatch } from "@/lib/types";
 
@@ -23,6 +23,7 @@ export async function GET(req: Request, ctx: Ctx) {
     run: selected ?? null,
     steps: selected ? listRunSteps(selected.id) : [],
     llmCalls: selected ? listLlmCalls(selected.id) : [],
+    engineerTaskBatches: selected ? listEngineerTaskBatches(selected.id) : [],
     checkpoint: selected ? latestCheckpoint(selected.id) ?? null : null,
   });
 }

@@ -11,6 +11,11 @@
  *   MOCK_DELAY_MS=20             首包与分片延迟
  *   MOCK_ABORT_AFTER_CHUNKS=2    指定分片后断开连接
  *   MOCK_EMPTY_TARGET=src/App.tsx 指定文件首次返回空正文,验证单文件重试
+ *   MOCK_EMPTY_FULL_TARGET=src/App.tsx 既有文件 patch 与首次完整正文均为空,验证回退后重试
+ *   MOCK_EMPTY_TASK=task-2     指定任务连续两次空响应,验证外层自纠只重做当前任务
+ *   MOCK_BAD_TASK=task-2       指定任务持续返回语法错误,验证回滚废弃活动批次
+ *   MOCK_QA_FAIL_ONCE=1        首次 QA 语义审查驳回,验证返工创建新批次
+ *   MOCK_EMPTY_ALL_UNTIL=3     第 2 次至指定调用均为空,验证阶段自动恢复
  */
 import http from "node:http";
 
@@ -22,7 +27,14 @@ const typeErrorOnce = process.env.MOCK_TYPE_ERROR_ONCE === "1";
 let typeErrorPending = typeErrorOnce;
 const supervisorState = process.env.MOCK_SUPERVISOR_STATE || "";
 const emptyTarget = process.env.MOCK_EMPTY_TARGET || "";
+const emptyFullTarget = process.env.MOCK_EMPTY_FULL_TARGET || "";
+const emptyTask = process.env.MOCK_EMPTY_TASK || "";
+const badTask = process.env.MOCK_BAD_TASK || "";
+const qaFailOnce = process.env.MOCK_QA_FAIL_ONCE === "1";
+let qaFailPending = qaFailOnce;
+const emptyAllUntil = Number(process.env.MOCK_EMPTY_ALL_UNTIL || 0);
 const emptiedTargets = new Set();
+const emptyTaskCalls = new Map();
 const includeUsage = process.env.MOCK_USAGE !== "0";
 const forceNonStream = process.env.MOCK_NON_STREAM === "1";
 const unsupportedStreamUsage = process.env.MOCK_UNSUPPORTED_STREAM_USAGE === "1";
@@ -85,6 +97,32 @@ const usageFor = (reqBody, content, reasoning) => {
   return { input, output, reasoning: reasoningTokens, cachedInput: 0, total: input + output };
 };
 
+function engineerPlan(userText) {
+  const section = userText.match(/目标文件\(任务必须恰好覆盖\):([\s\S]*?)(?:\n\n|$)/)?.[1] ?? "src/App.tsx";
+  const targets = [...new Set(section.match(/src\/[\w./-]+\.(?:tsx|ts)/g) ?? [])];
+  const orderedTargets = [...targets].sort((a, b) => {
+    if (a === "src/App.tsx") return 1;
+    if (b === "src/App.tsx") return -1;
+    if (a === "src/types.ts") return -1;
+    if (b === "src/types.ts") return 1;
+    return a.localeCompare(b);
+  });
+  const groups = orderedTargets.map((target) => [target]);
+  return JSON.stringify({
+    tasks: groups.map((targetFiles, index) => {
+      const isApp = targetFiles.includes("src/App.tsx");
+      return {
+        id: `task-${index + 1}`,
+        title: isApp ? "集成应用入口" : index === 0 && targetFiles.includes("src/types.ts") ? "建立数据契约" : "实现功能组件",
+        goal: `Mock 实现 ${targetFiles.join("、")}`,
+        targetFiles,
+        dependsOn: isApp ? groups.slice(0, -1).map((_, depIndex) => `task-${depIndex + 1}`) : index ? [`task-${index}`] : [],
+        acceptance: ["语法有效且满足 Mock 验收"],
+      };
+    }),
+  });
+}
+
 function responseFor(reqBody, system) {
   let content;
   let role = "other";
@@ -94,7 +132,16 @@ function responseFor(reqBody, system) {
     role = "probe";
   } else if (system.includes("QA 工程师")) {
     role = "qa";
-    content = JSON.stringify({ passed: true, issues: [] });
+    const shouldFail = qaFailPending;
+    qaFailPending = false;
+    content = JSON.stringify(shouldFail ? { passed: false, issues: ["src/App.tsx: Mock 要求返工"] } : { passed: true, issues: [] });
+  } else if (system.includes("任务规划器")) {
+    role = "engineer_plan";
+    const userText = (reqBody.messages ?? [])
+      .filter((message) => message.role === "user")
+      .map((message) => message.content)
+      .join("\n");
+    content = engineerPlan(userText);
   } else if (system.includes("前端工程师")) {
     role = "engineer";
     const userText = (reqBody.messages ?? [])
@@ -102,13 +149,16 @@ function responseFor(reqBody, system) {
       .map((message) => message.content)
       .join("\n");
     const target = userText.match(/本次目标文件:(src\/[\w./-]+\.(?:tsx|ts))/)?.[1];
+    const currentTask = userText.match(/当前任务:(task-[\w-]+)/)?.[1] ?? "";
     if (typeErrorOnce && userText.includes("TypeScript 跨文件检查失败") && target !== "src/components/Header.tsx") {
       throw new Error(`类型返工命中了非诊断文件:${target ?? "未知"}`);
     }
     // patch 协议验证(仅当请求携带 diff 格式说明):App/Footer 返回真实 hunks,其余文件返回整文件走回退路径
     if (userText.includes("最小 diff hunks")) {
-      if (target === "src/App.tsx") {
-        content = '--- FILE: src/App.tsx ---\n```diff\n@@ -52,4 +52,4 @@\n   return (\n-    <main className="mx-auto max-w-xl p-6">\n+    <main className="mx-auto max-w-xl bg-sky-50 p-6">\n       <Header />\n```';
+      if (target === emptyFullTarget) {
+        content = "";
+      } else if (target === "src/App.tsx") {
+        content = '--- FILE: src/App.tsx ---\n```diff\n@@ -52,4 +52,4 @@\n   return (\n-    <main className="mx-auto max-w-xl p-6">\n+    <main className="mx-auto max-w-xl bg-[linear-gradient(135deg,#e0f2fe,#f5f3ff)] p-6 shadow-[0_0_40px_rgba(59,130,246,0.25)]">\n       <Header />\n```';
       } else if (target === "src/components/Footer.tsx") {
         content = '--- FILE: src/components/Footer.tsx ---\n```diff\n@@ -1,1 +1,1 @@\n-export default function Footer() { return <p className="text-sm text-gray-400">由 Mock LLM 生成</p>; }\n+export default function Footer() { return <p className="text-sm text-gray-400">由 Mock LLM 生成(已修复)</p>; }\n```';
       } else {
@@ -121,7 +171,16 @@ function responseFor(reqBody, system) {
     } else {
       const file = componentFiles(brokenCode ? BROKEN_APP : GOOD_APP).find((item) => item.path === target);
       if (!file) throw new Error(`Mock 未配置目标文件:${target}`);
-      if (target === emptyTarget && !emptiedTargets.has(target)) {
+      const taskCalls = (emptyTaskCalls.get(currentTask) ?? 0) + 1;
+      emptyTaskCalls.set(currentTask, taskCalls);
+      if (currentTask && currentTask === badTask) {
+        content = `--- FILE: ${file.path} ---\n\`\`\`tsx\nexport default function Broken( {\n\`\`\``;
+      } else if (currentTask && currentTask === emptyTask && taskCalls <= 2) {
+        content = "";
+      } else if (target === emptyFullTarget && !emptiedTargets.has(`full:${target}`)) {
+        emptiedTargets.add(`full:${target}`);
+        content = "";
+      } else if (target === emptyTarget && !emptiedTargets.has(target)) {
         emptiedTargets.add(target);
         content = "";
       } else if (typeErrorPending && target === "src/components/Header.tsx") {
@@ -146,6 +205,7 @@ function responseFor(reqBody, system) {
   } else {
     content = PRD;
   }
+  if (callCount > 1 && callCount <= emptyAllUntil) content = "";
   return { role, content };
 }
 

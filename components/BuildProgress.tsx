@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { AgentRole, LiveStep, MachineState, Run, StepPhase } from "@/lib/types";
+import type { AgentRole, EngineerTask, LiveStep, MachineState, Run, StepPhase } from "@/lib/types";
 import { AGENTS, parseRunBudgetPolicy } from "@/lib/types";
 
 const STAGES: { state: MachineState; label: string; role: AgentRole }[] = [
@@ -58,6 +58,7 @@ export default function BuildProgress({
   startedAt,
   run,
   liveStep,
+  engineerTasks = [],
   stepStartedAt,
   activityOpen,
   activityUnread,
@@ -70,6 +71,7 @@ export default function BuildProgress({
   startedAt: string | null;
   run: Run | null;
   liveStep: LiveStep | null;
+  engineerTasks?: EngineerTask[];
   stepStartedAt: number | null;
   activityOpen: boolean;
   activityUnread: number;
@@ -104,6 +106,9 @@ export default function BuildProgress({
   const stepElapsed = currentStepStartedAt ? Math.max(0, now - currentStepStartedAt) : 0;
   const quietMs = liveStep ? Math.max(0, now - liveStep.lastActivityAt) : 0;
   const phaseLabel = liveStep ? PHASE_LABEL[liveStep.phase] : agent ? "正在准备上下文" : null;
+  const engineerDone = engineerTasks.filter((task) => task.status === "done").length;
+  const engineerCurrent = engineerTasks.find((task) => task.status === "running" || task.status === "error")
+    ?? engineerTasks.find((task) => task.status === "pending");
 
   async function stop() {
     if (!onStop || stopping) return;
@@ -127,6 +132,7 @@ export default function BuildProgress({
           {agent.name}
           <span className="hidden font-normal opacity-70 sm:inline">
             {phaseLabel ?? `正在执行:${STATE_LABEL[machineState ?? "planning"] ?? "任务"}`}
+            {currentAgent === "engineer" && engineerTasks.length > 0 ? ` · 任务 ${engineerDone}/${engineerTasks.length}` : ""}
           </span>
         </span>
       )}
@@ -171,6 +177,11 @@ export default function BuildProgress({
             {awaiting ? "等待你的通过或驳回;运行计时已暂停" : phaseLabel}
           </span>
           {!awaiting && currentStepStartedAt && <span className="font-mono tabular-nums">本步 {duration(stepElapsed)}</span>}
+          {!awaiting && currentAgent === "engineer" && engineerCurrent && (
+            <span className="max-w-full truncate text-emerald-600" title={engineerCurrent.title}>
+              当前:{engineerCurrent.title}({engineerDone}/{engineerTasks.length})
+            </span>
+          )}
           {!awaiting && liveStep && (
             <span className={quietMs >= 15_000 ? "text-amber-600" : "text-ink-400"}>
               {quietMs < 2000 ? "刚刚收到模型活动" : `最近活动 ${Math.floor(quietMs / 1000)} 秒前`}

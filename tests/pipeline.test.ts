@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { EngineerTaskBatch } from "../lib/types";
 
 const directory = mkdtempSync(path.join(tmpdir(), "atoms-pipeline-"));
 process.env.ATOMS_DB_PATH = path.join(directory, "test.db");
@@ -17,6 +18,7 @@ const { setSelectedModelId } = await import("../server/llm/selection");
 const { subscribe } = await import("../server/events");
 const {
   recoverStaleRuns,
+  resumeRun,
   runLoop,
   startRun,
   stopRun,
@@ -94,8 +96,14 @@ test("正常 mock 流式完成六份 Artifact,思考与 provider usage 全链路
   const stopMock = await startMock();
   const project = setupProject();
   const thinkingDeltas: string[] = [];
+  const taskSnapshots: EngineerTaskBatch[] = [];
+  const unpublishedTaskEvents: number[] = [];
   const unsubscribe = subscribe(project.id, (event) => {
     if (event.kind === "step_delta" && event.channel === "thinking") thinkingDeltas.push(event.delta);
+    if (event.kind === "engineer_tasks") {
+      taskSnapshots.push(event.batch);
+      if (event.batch.status === "active" && repo.listAppFiles(project.id).length === 0) unpublishedTaskEvents.push(1);
+    }
   });
   try {
     const run = await startRun(project.id, { autoConfirm: true });
@@ -110,7 +118,7 @@ test("正常 mock 流式完成六份 Artifact,思考与 provider usage 全链路
       "architecture", "code", "design", "plan", "prd", "review",
     ]);
     assert.equal(final.step_count, 6);
-    assert.equal(final.llm_call_count, 10); // 总管/分析/设计/架构/QA 各 1 次 + 逐文件生成 5 次
+    assert.equal(final.llm_call_count, 11); // 总管/分析/设计/架构/任务规划/QA 各 1 次 + 逐文件生成 5 次
     assert.equal(final.tool_call_count, 7); // 六个 Skill hook + 一次 QA 静态检查
     const filePaths = repo.listAppFiles(project.id).map((file) => file.path);
     assert.ok(!filePaths.includes("src/components/RequirementCard.tsx")); // 首次 LLM 构建不混入内置兜底组件
@@ -125,8 +133,16 @@ test("正常 mock 流式完成六份 Artifact,思考与 provider usage 全链路
     const steps = repo.listRunSteps(run.id);
     assert.equal(steps.filter((step) => step.status === "done").length, 6);
     assert.ok(steps.every((step) => Boolean(step.thinking)));
-    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "done").length, 10);
+    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "done").length, 11);
     assert.ok(repo.listLlmCalls(run.id).every((call) => call.usage_source === "provider"));
+    assert.equal(steps.filter((step) => step.state === "coding").length, 1);
+    const batch = repo.getActiveEngineerTaskBatch(run.id) ?? repo.listEngineerTaskBatches(run.id)[0];
+    assert.equal(batch.status, "done");
+    assert.deepEqual(batch.tasks.map((task) => task.id), ["task-1", "task-2", "task-3", "task-4", "task-5", "integration"]);
+    assert.deepEqual(batch.tasks[4].depends_on, ["task-1", "task-2", "task-3", "task-4"]);
+    assert.ok(batch.tasks.every((task) => task.status === "done"));
+    assert.ok(taskSnapshots.length >= batch.tasks.length * 2);
+    assert.equal(unpublishedTaskEvents.length, taskSnapshots.filter((snapshot) => snapshot.status === "active").length);
   } finally {
     unsubscribe();
     await stopMock();
@@ -143,15 +159,144 @@ test("单文件空响应仅重试该文件,不回炉整个工程师环节", { ti
 
     const final = repo.getRun(run.id)!;
     assert.equal(final.status, "done");
-    assert.equal(final.llm_call_count, 11);
+    assert.equal(final.llm_call_count, 12);
     const codingSteps = repo.listRunSteps(run.id).filter((step) => step.state === "coding");
     assert.equal(codingSteps.length, 1);
     assert.equal(codingSteps[0].status, "done");
     const calls = repo.listLlmCalls(run.id);
     assert.equal(calls.filter((call) => call.status === "error").length, 1);
-    assert.equal(calls.filter((call) => call.status === "done").length, 10);
+    assert.equal(calls.filter((call) => call.status === "done").length, 11);
     assert.ok(repo.listAppFiles(project.id).some((file) => file.path === "src/App.tsx"));
   } finally {
+    await stopMock();
+  }
+});
+
+test("第二个工程师任务连续空响应后,外层自纠只重做当前任务", { timeout: 20000 }, async () => {
+  const stopMock = await startMock({ MOCK_EMPTY_TASK: "task-2" });
+  const project = setupProject();
+  const snapshots: EngineerTaskBatch[] = [];
+  let unsubscribe = () => {};
+  try {
+    const run = await startRun(project.id, { autoConfirm: true });
+    assert.ok(run);
+    unsubscribe = subscribe(project.id, (event) => {
+      if (event.kind === "engineer_tasks") snapshots.push(event.batch);
+    });
+    await runLoop(run.id);
+
+    const final = repo.getRun(run.id)!;
+    assert.equal(final.status, "done");
+    assert.equal(final.llm_call_count, 13);
+    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "error").length, 2);
+    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "done").length, 11);
+    assert.equal(snapshots.filter((batch) => batch.tasks[0]?.status === "running").length, 1);
+    assert.equal(snapshots.filter((batch) => batch.tasks[1]?.status === "running").length, 2);
+    assert.equal(snapshots.filter((batch, index) =>
+      batch.tasks[1]?.status === "error" && snapshots[index - 1]?.tasks[1]?.status !== "error"
+    ).length, 1);
+    const batch = repo.listEngineerTaskBatches(run.id)[0];
+    assert.equal(batch.status, "done");
+    assert.ok(batch.tasks.every((task) => task.status === "done"));
+  } finally {
+    unsubscribe();
+    await stopMock();
+  }
+});
+
+test("手动停止保留已完成任务与失败原因,恢复后跳过已完成任务", { timeout: 20000 }, async () => {
+  const stopMock = await startMock({ MOCK_DELAY_MS: "50" });
+  const project = setupProject();
+  const snapshots: EngineerTaskBatch[] = [];
+  let stopRequested = false;
+  let unsubscribe = () => {};
+  try {
+    const run = await startRun(project.id, { autoConfirm: true });
+    assert.ok(run);
+    unsubscribe = subscribe(project.id, (event) => {
+      if (event.kind !== "engineer_tasks") return;
+      snapshots.push(event.batch);
+      if (!stopRequested && event.batch.tasks.some((task) => task.id === "task-2" && task.status === "running")) {
+        stopRequested = true;
+        stopRun(run.id);
+      }
+    });
+    await runLoop(run.id);
+
+    assert.equal(stopRequested, true);
+    assert.equal(repo.getRun(run.id)?.status, "cancelled");
+    const stoppedBatch = repo.getActiveEngineerTaskBatch(run.id)!;
+    assert.equal(stoppedBatch.tasks[0].status, "done");
+    assert.equal(stoppedBatch.tasks[1].status, "error");
+    assert.match(stoppedBatch.tasks[1].error ?? "", /停止|abort|终止/i);
+    assert.equal(repo.listAppFiles(project.id).length, 0);
+
+    const resumed = await resumeRun(run.id);
+    assert.equal(resumed.status, 200);
+    await runLoop(run.id);
+    assert.equal(repo.getRun(run.id)?.status, "done");
+    assert.equal(repo.getActiveEngineerTaskBatch(run.id), undefined);
+    assert.equal(repo.listEngineerTaskBatches(run.id)[0].status, "done");
+    assert.equal(snapshots.filter((batch) => batch.tasks[0]?.status === "running").length, 1);
+    assert.equal(snapshots.filter((batch) => batch.tasks[1]?.status === "running").length, 2);
+  } finally {
+    unsubscribe();
+    await stopMock();
+  }
+});
+
+test("已有文件 patch 回退后完整正文为空,仅补试当前文件且不恢复整个阶段", { timeout: 20000 }, async () => {
+  let stopMock = await startMock();
+  const project = setupProject();
+  try {
+    const first = await startRun(project.id, { autoConfirm: true });
+    assert.ok(first);
+    await runLoop(first.id);
+    assert.equal(repo.getRun(first.id)?.status, "done");
+
+    await stopMock();
+    stopMock = await startMock({ MOCK_EMPTY_FULL_TARGET: "src/App.tsx" });
+    repo.addMessage(project.id, "user", "把背景调的更炫一点儿,增加渐变和光效");
+    const second = await startRun(project.id, { autoConfirm: true });
+    assert.ok(second);
+    await runLoop(second.id);
+
+    const final = repo.getRun(second.id)!;
+    assert.equal(final.status, "done");
+    assert.equal(final.llm_call_count, 6); // 总管 + 任务规划 + 空 patch + 空完整正文 + 当前文件补试 + QA
+    assert.equal(final.resume_count, 0);
+    const codingSteps = repo.listRunSteps(second.id).filter((step) => step.state === "coding");
+    assert.equal(codingSteps.length, 1);
+    assert.equal(codingSteps[0].status, "done");
+    const calls = repo.listLlmCalls(second.id);
+    assert.equal(calls.filter((call) => call.status === "error").length, 2);
+    assert.equal(calls.filter((call) => call.status === "done").length, 4);
+  } finally {
+    await stopMock();
+  }
+});
+
+test("连续临时空响应自动从检查点恢复并完成项目,不进入终态", { timeout: 20000 }, async () => {
+  const stopMock = await startMock({ MOCK_EMPTY_ALL_UNTIL: "3" });
+  const project = setupProject();
+  const events: string[] = [];
+  const unsubscribe = subscribe(project.id, (event) => events.push(event.kind));
+  try {
+    const run = await startRun(project.id, { autoConfirm: true });
+    assert.ok(run);
+    await runLoop(run.id);
+
+    const final = repo.getRun(run.id)!;
+    assert.equal(final.status, "done");
+    assert.equal(final.resume_count, 1);
+    assert.equal(final.llm_call_count, 13); // 正常 11 次 + 需求分析两次临时空响应
+    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "error").length, 2);
+    assert.ok(events.includes("retry"));
+    assert.ok(events.includes("resumed"));
+    assert.ok(repo.listMessages(project.id).some((message) => message.content.includes("临时模型/网络故障")));
+    assert.equal(repo.listArtifacts(project.id).filter((artifact) => artifact.type === "prd").length, 1);
+  } finally {
+    unsubscribe();
     await stopMock();
   }
 });
@@ -167,7 +312,7 @@ test("工程师提交前定向修复类型错误,不进入外层 QA 返工", { t
     const final = repo.getRun(run.id)!;
     assert.equal(final.status, "done");
     assert.equal(final.fix_count, 0);
-    assert.equal(final.llm_call_count, 12); // 正常 10 次 + Header patch/整文件修复各 1 次
+    assert.equal(final.llm_call_count, 13); // 正常 11 次 + Header patch/整文件修复各 1 次
     const states = repo.listRunSteps(run.id).filter((step) => step.status === "done").map((step) => step.state);
     assert.ok(!states.includes("fixing"));
     assert.equal(states.filter((state) => state === "coding").length, 1);
@@ -175,6 +320,62 @@ test("工程师提交前定向修复类型错误,不进入外层 QA 返工", { t
     assert.ok(header?.content.includes("Mock 应用"));
     assert.ok(!header?.content.includes("missingRevealRef"));
   } finally {
+    await stopMock();
+  }
+});
+
+test("QA 返工创建独立工程师批次,原批次保持已完成", { timeout: 30000 }, async () => {
+  const stopMock = await startMock({ MOCK_QA_FAIL_ONCE: "1" });
+  const project = setupProject();
+  try {
+    const run = await startRun(project.id, { autoConfirm: true });
+    assert.ok(run);
+    await runLoop(run.id);
+
+    const final = repo.getRun(run.id)!;
+    assert.equal(final.status, "done");
+    assert.equal(final.fix_count, 1);
+    const batches = repo.listEngineerTaskBatches(run.id);
+    assert.equal(batches.length, 2);
+    assert.notEqual(batches[0].id, batches[1].id);
+    assert.deepEqual(batches.map((batch) => batch.state), ["coding", "fixing"]);
+    assert.ok(batches.every((batch) => batch.status === "done"));
+    assert.ok(batches.every((batch) => batch.tasks.every((task) => task.status === "done")));
+    const states = repo.listRunSteps(run.id).filter((step) => step.status === "done").map((step) => step.state);
+    assert.deepEqual(states.filter((state) => state === "coding" || state === "fixing"), ["coding", "fixing"]);
+  } finally {
+    await stopMock();
+  }
+});
+
+test("工程师重试耗尽后回滚上游并废弃活动任务批次", { timeout: 20000 }, async () => {
+  const stopMock = await startMock({ MOCK_BAD_TASK: "task-2" });
+  const project = setupProject();
+  let rollbackTarget: string | null = null;
+  let unsubscribe = () => {};
+  try {
+    const run = await startRun(project.id, { autoConfirm: true });
+    assert.ok(run);
+    unsubscribe = subscribe(project.id, (event) => {
+      if (event.kind !== "rollback") return;
+      rollbackTarget = event.toState;
+      stopRun(run.id); // 隔离首次回滚断言,避免状态机立刻再次进入同一故障链路
+    });
+    await runLoop(run.id);
+
+    const current = repo.getRun(run.id)!;
+    assert.equal(current.status, "cancelled");
+    assert.equal(rollbackTarget, "architecting");
+    assert.equal(current.rollback_count, 1);
+    const batch = repo.listEngineerTaskBatches(run.id)[0];
+    assert.equal(batch.status, "aborted");
+    assert.equal(batch.tasks[0].status, "done");
+    assert.equal(batch.tasks[1].status, "error");
+    assert.match(batch.tasks[1].error ?? "", /语法校验/);
+    assert.equal(repo.getActiveEngineerTaskBatch(run.id), undefined);
+    assert.equal(repo.listAppFiles(project.id).length, 0);
+  } finally {
+    unsubscribe();
     await stopMock();
   }
 });
@@ -201,14 +402,14 @@ test("坏 PRD 首次失败进入自纠,保留失败审计且无污染 Artifact",
     assert.match(prds[0].content, /# 产品需求文档/);
     assert.ok(!prds.some((artifact) => artifact.content.includes("缺少文档标题的测试响应")));
     assert.equal(events.filter((kind) => kind === "retry").length, 1);
-    assert.equal(repo.getRun(run.id)?.llm_call_count, 11); // 正常 10 次 + 需求分析首次失败 1 次
+    assert.equal(repo.getRun(run.id)?.llm_call_count, 12); // 正常 11 次 + 需求分析首次失败 1 次
   } finally {
     unsubscribe();
     await stopMock();
   }
 });
 
-test("已有工程局部调色直达最小 diff,跳过完整 SOP 且不改其他源码", { timeout: 20000 }, async () => {
+test("已有工程模糊背景美化直达最小 diff,跳过完整 SOP 且不改其他源码", { timeout: 20000 }, async () => {
   const stopMock = await startMock();
   const project = setupProject();
   try {
@@ -223,7 +424,7 @@ test("已有工程局部调色直达最小 diff,跳过完整 SOP 且不改其他
         .filter((file) => file.path.startsWith("src/") && file.path !== "src/App.tsx")
         .map((file) => [file.path, file.content])
     );
-    repo.addMessage(project.id, "user", "把主区域背景色调成浅蓝色");
+    repo.addMessage(project.id, "user", "把背景调的更炫一点儿,增加渐变和光效");
     const run = await startRun(project.id, { autoConfirm: true });
     assert.ok(run);
     await runLoop(run.id);
@@ -231,16 +432,17 @@ test("已有工程局部调色直达最小 diff,跳过完整 SOP 且不改其他
     const final = repo.getRun(run.id)!;
     assert.equal(final.status, "done");
     assert.equal(final.step_count, 3);
-    assert.equal(final.llm_call_count, 3);
+    assert.equal(final.llm_call_count, 4);
     const steps = repo.listRunSteps(run.id);
     assert.deepEqual(steps.filter((step) => step.status === "done").map((step) => step.state), [
       "planning", "coding", "reviewing",
     ]);
-    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "done").length, 3);
+    assert.equal(repo.listLlmCalls(run.id).filter((call) => call.status === "done").length, 4);
 
     const afterFiles = repo.listAppFiles(project.id);
     const app = afterFiles.find((file) => file.path === "src/App.tsx");
-    assert.ok(app?.content.includes('className="mx-auto max-w-xl bg-sky-50 p-6"'));
+    assert.ok(app?.content.includes("bg-[linear-gradient(135deg,#e0f2fe,#f5f3ff)]"));
+    assert.ok(app?.content.includes("shadow-[0_0_40px_rgba(59,130,246,0.25)]"));
     assert.notEqual(app?.content, beforeFiles.find((file) => file.path === "src/App.tsx")?.content);
     for (const [filePath, content] of beforeOtherSource) {
       assert.equal(afterFiles.find((file) => file.path === filePath)?.content, content, `${filePath} 不应被修改`);
@@ -337,7 +539,7 @@ test("自动任务超时真正中止在途请求并结算日志,重复启动复�
     assert.match(duplicate.error ?? "", /已有运行中/);
 
     getDb().prepare(`UPDATE auto_task_logs SET started_at = ? WHERE id = ?`).run(
-      new Date(Date.now() - 16 * 60_000).toISOString(),
+      new Date(Date.now() - 61 * 60_000).toISOString(),
       first.logId
     );
     await finalizeRunningLogs();
@@ -349,7 +551,7 @@ test("自动任务超时真正中止在途请求并结算日志,重复启动复�
     assert.equal(repo.getProject(run.project_id)?.status, "error");
     const finishedLog = repo.listAutoTaskLogs().find((log) => log.id === first.logId)!;
     assert.equal(finishedLog.status, "error");
-    assert.match(finishedLog.error ?? "", /15 分钟上限/);
+    assert.match(finishedLog.error ?? "", /60 分钟上限/);
     assert.ok(finishedLog.finished_at);
     assert.ok(repo.listLlmCalls(run.id).every((call) => call.status !== "running"));
   } finally {

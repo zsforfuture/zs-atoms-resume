@@ -8,6 +8,7 @@ import type {
   AppVersion,
   Artifact,
   Checkpoint,
+  EngineerTaskBatch,
   GateId,
   LiveStep,
   LlmCallRecord,
@@ -22,6 +23,7 @@ import type {
 import { AGENTS } from "@/lib/types";
 import ArtifactCard from "./ArtifactCard";
 import BuildProgress from "./BuildProgress";
+import EngineerTaskList from "./EngineerTaskList";
 import PreviewPane, { type HistoryView } from "./PreviewPane";
 import ModelPicker from "./ModelPicker";
 import RunReport from "./RunReport";
@@ -62,6 +64,7 @@ export default function Workspace({
   initialRuns,
   initialSteps,
   initialLlmCalls,
+  initialEngineerTaskBatches,
   initialCheckpoint,
   initialVersions,
 }: {
@@ -74,6 +77,7 @@ export default function Workspace({
   initialRuns: Run[];
   initialSteps: RunStepRecord[];
   initialLlmCalls: LlmCallRecord[];
+  initialEngineerTaskBatches: EngineerTaskBatch[];
   initialCheckpoint: Checkpoint | null;
   initialVersions: AppVersion[];
 }) {
@@ -123,6 +127,7 @@ export default function Workspace({
   const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRun?.id ?? null);
   const [steps, setSteps] = useState<RunStepRecord[]>(initialSteps);
   const [llmCalls, setLlmCalls] = useState<LlmCallRecord[]>(initialLlmCalls);
+  const [engineerTaskBatches, setEngineerTaskBatches] = useState<EngineerTaskBatch[]>(initialEngineerTaskBatches);
   const [checkpoint, setCheckpoint] = useState<Checkpoint | null>(initialCheckpoint);
   /** 上一执行态:awaiting_confirm 时用于阶段圆点定位 */
   const [lastExecState, setLastExecState] = useState<MachineState | null>(null);
@@ -139,6 +144,8 @@ export default function Workspace({
   const [deciding, setDeciding] = useState(false);
   const selectedRun = runs.find((run) => run.id === selectedRunId) ?? null;
   const progressRun = activeRun ?? selectedRun;
+  const currentEngineerBatch = engineerTaskBatches.at(-1) ?? null;
+  const progressEngineerTasks = progressRun?.id === selectedRunId ? currentEngineerBatch?.tasks ?? [] : [];
   const selectedRunIdRef = useRef(selectedRunId);
 
   const mergeThinking = useCallback((records: RunStepRecord[]) => {
@@ -156,9 +163,10 @@ export default function Workspace({
   const refreshRunDetails = useCallback(async (runId: string) => {
     const res = await fetch(`/api/projects/${project.id}/runs?runId=${runId}`, { cache: "no-store" });
     const data = await res.json();
-    if (!res.ok) return;
+    if (!res.ok || selectedRunIdRef.current !== runId) return;
     setSteps(data.steps ?? []);
     setLlmCalls(data.llmCalls ?? []);
+    setEngineerTaskBatches(data.engineerTaskBatches ?? []);
     setCheckpoint(data.checkpoint ?? null);
     setActiveRun(data.activeRun ?? null);
     if (data.run) {
@@ -279,6 +287,7 @@ export default function Workspace({
           setSelectedRunId(event.run.id);
           setSteps([]);
           setLlmCalls([]);
+          setEngineerTaskBatches([]);
           setCheckpoint(null);
           setMachineState(event.run.state);
           setRunStartedAt(event.run.created_at);
@@ -288,6 +297,13 @@ export default function Workspace({
           liveRef.current = null;
           setLiveStep(null);
           break;
+        case "engineer_tasks": {
+          if (event.batch.run_id !== selectedRunIdRef.current) break;
+          setEngineerTaskBatches((prev) => prev.some((batch) => batch.id === event.batch.id)
+            ? prev.map((batch) => batch.id === event.batch.id ? event.batch : batch)
+            : [...prev, event.batch]);
+          break;
+        }
         case "run_metrics":
           rememberRun(event.run);
           setActiveRun((current) => event.run.status === "active" || current?.id === event.run.id
@@ -646,6 +662,7 @@ export default function Workspace({
               startedAt={runStartedAt}
               run={progressRun}
               liveStep={liveStep}
+              engineerTasks={progressEngineerTasks}
               stepStartedAt={stepStartedAt}
               activityOpen={activityOpen}
               activityUnread={activityUnread}
@@ -658,6 +675,11 @@ export default function Workspace({
               onStop={activeRun ? stopCurrentRun : undefined}
             />
           )}
+          <EngineerTaskList
+            key={currentEngineerBatch?.id ?? "no-engineer-tasks"}
+            batch={currentEngineerBatch}
+            currentPhase={liveStep?.role === "engineer" && liveStep.id.startsWith(`${selectedRunId}:`) ? liveStep.phase : null}
+          />
           {latestNotice && status === "building" && (
             <div
               role="status"
