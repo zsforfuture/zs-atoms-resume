@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { buildSpec } from "../server/agents/engine";
 import { buildHistoryText } from "../server/agents/context";
 import { productNameFromPrd } from "../server/agents/engine/intent";
-import { inferLocalScope, sanitizeScope } from "../server/agents/machine/supervisor";
+import { inferLocalScope, inferScopeFromPlan, sanitizeScope } from "../server/agents/machine/supervisor";
 import type { ExecutorContext } from "../server/agents/machine/types";
 import type { AppFile, Message } from "../lib/types";
 
@@ -46,6 +46,8 @@ test("迭代指令继承形态与名称,不覆盖原始需求", () => {
   const local = buildSpec("把主区域背景色调成浅蓝色", base);
   assert.equal(local.accent, base.accent);
   assert.equal(local.accentName, base.accentName);
+  const vagueLocal = buildSpec("把背景调的更炫一点儿,加些浅蓝渐变", base);
+  assert.equal(vagueLocal.accent, base.accent);
 });
 
 test("文件修复指令不覆盖项目名,显式命名仍允许改名", () => {
@@ -124,18 +126,33 @@ test("总管影响范围清洗:空清单/非法 mode/非数组 files 一律退�
   assert.equal(sanitizeScope("incremental", scopeCtx(["src/App.tsx"])), null);
 });
 
-test("局部调色指令确定性定位 App,显式文件路径优先且整体重构不进入快速路径", () => {
+test("局部视觉指令确定性定位 App,显式小功能文件优先且整体重构不进入快速路径", () => {
   const ctx = scopeCtx(["src/App.tsx", "src/components/Header.tsx"]);
   ctx.spec = { instruction: "把主色和背景色调成深海蓝" } as ExecutorContext["spec"];
   assert.deepEqual(inferLocalScope(ctx), {
     mode: "incremental",
     files: ["src/App.tsx"],
-    reason: "明确的局部样式或文案修改",
+    reason: "明确的局部样式、文案或文件修改",
   });
-  ctx.spec.instruction = "只修改 src/components/Header.tsx 的标题文案";
+  ctx.spec.instruction = "把背景调的更炫一点儿,增加渐变和光效";
+  assert.deepEqual(inferLocalScope(ctx)?.files, ["src/App.tsx"]);
+  ctx.spec.instruction = "只修改 src/components/Header.tsx,增加一个收起按钮";
   assert.deepEqual(inferLocalScope(ctx)?.files, ["src/components/Header.tsx"]);
+  ctx.spec.instruction = "添加一个小功能";
+  assert.deepEqual(inferLocalScope(ctx)?.files, ["src/App.tsx"]);
   ctx.spec.instruction = "重构整个应用的颜色系统";
   assert.equal(inferLocalScope(ctx), null);
+});
+
+test("总管 JSON scope 缺失时复用计划正文的文件定位,整体调整不误判为增量", () => {
+  const ctx = scopeCtx(["src/App.tsx", "src/components/Header.tsx"]);
+  ctx.spec = { instruction: "增加一个小功能" } as ExecutorContext["spec"];
+  assert.deepEqual(
+    inferScopeFromPlan("# 执行计划\n仅修改 src/App.tsx 与 src/components/Header.tsx,不动其他文件。", ctx),
+    { mode: "incremental", files: ["src/App.tsx", "src/components/Header.tsx"], reason: "总管计划中明确的目标文件" }
+  );
+  ctx.spec.instruction = "重新设计整个应用";
+  assert.equal(inferScopeFromPlan("# 执行计划\n修改 src/App.tsx。", ctx), null);
 });
 
 test("总管影响范围清洗:full 模式保留模式与依据,但不携带文件清单", () => {

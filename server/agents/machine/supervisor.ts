@@ -85,17 +85,27 @@ export function sanitizeScope(raw: unknown, ctx: ExecutorContext): RunScope | nu
   };
 }
 
-/** 明确的局部样式/文案指令走确定性快速路径,避免模型漏填 scope 时白跑完整 SOP。 */
+const WHOLE_APP_CHANGE = /(重做|重构|重新设计|全部重写|全量重建|整个应用|整个项目|所有文件|全新构建)/i;
+const LOCAL_PATCH_CHANGE = /(调色|颜色|主色|配色|背景|字体|字号|圆角|间距|阴影|文案|标题|按钮文字|样式|视觉|渐变|光效|发光|动效|动画|炫|美化|小功能|小调整|小改动)/i;
+
+/** 总管正文已经定位文件但 JSON scope 缺失时,直接恢复该决策,不追加第二次规划调用。 */
+export function inferScopeFromPlan(plan: string, ctx: ExecutorContext): RunScope | null {
+  if (!ctx.files.length || WHOLE_APP_CHANGE.test(ctx.spec.instruction ?? "")) return null;
+  const files = [...new Set(plan.match(/src\/[\w./-]+\.(?:tsx|ts)/g) ?? [])];
+  if (!files.length) return null;
+  return sanitizeScope({ mode: "incremental", files, reason: "总管计划中明确的目标文件" }, ctx);
+}
+
+/** 局部视觉/文案或显式文件修改走确定性快速路径,避免模型漏填 scope 时退化为全量。 */
 export function inferLocalScope(ctx: ExecutorContext): RunScope | null {
   const instruction = ctx.spec.instruction?.trim() ?? "";
-  if (!instruction || !ctx.files.length) return null;
-  if (/(重做|重构|重新设计|全部重写|整个应用|全新构建)/i.test(instruction)) return null;
-  if (!/(调色|颜色|主色|配色|背景色|字体|字号|圆角|间距|阴影|文案|标题|按钮文字|局部样式)/i.test(instruction)) return null;
+  if (!instruction || !ctx.files.length || WHOLE_APP_CHANGE.test(instruction)) return null;
   const mentioned = ctx.files.map((file) => file.path).filter((path) => instruction.includes(path));
+  if (!mentioned.length && !LOCAL_PATCH_CHANGE.test(instruction)) return null;
   const fallback = ctx.files.find((file) => file.path === "src/App.tsx")?.path;
   const files = mentioned.length ? mentioned : fallback ? [fallback] : [];
   if (!files.length) return null;
-  return { mode: "incremental", files, reason: "明确的局部样式或文案修改" };
+  return { mode: "incremental", files, reason: "明确的局部样式、文案或文件修改" };
 }
 
 /** 项目状态盘点:给总管 LLM 决定「继续做什么」的事实基础 */
@@ -111,7 +121,7 @@ function statusReport(ctx: ExecutorContext): string {
     lines.push(`- ${type} v${latest.version}:${latest.title}(${latest.content.length} 字)· ${summary}`);
   }
   const files = ctx.files.map((f) => f.path);
-  lines.push(`- 工程文件:${files.length ? `${files.length} 个(${files.slice(0, 8).join("、")}${files.length > 8 ? "…" : ""})` : "未产出"}`);
+  lines.push(`- 工程文件:${files.length ? `${files.length} 个(${files.slice(0, 24).join("、")}${files.length > 24 ? "…" : ""})` : "未产出"}`);
   lines.push(`- 本轮运行:${ctx.run.run_no ? `第 ${ctx.run.run_no} 轮` : "首轮"}(状态 ${ctx.run.state})`);
   return lines.join("\n");
 }
@@ -166,7 +176,7 @@ ${feedbackLine}`;
 }
 
 const PLAN_SYSTEM =
-  "你是项目总管(Orion)。先在内部盘点总需求、历史对话、本轮指令、产物与文件状态,再输出本轮执行计划(Markdown),不要把内部推理写入正文。计划以「# 执行计划」为标题,围绕真实需求说明:①需求理解;②本轮动作与跳过环节的原因,落到功能点/文件/修改点;③主要风险与验收关注点。已有完整工程时,调色、文案、局部样式、bug 修复或小功能必须优先 continue_state=coding 且 scope.mode=incremental,只列最少现存或确需新增的 src 文件,不得重跑 PRD/设计/架构;整体重构或影响范围无法局部化时才回退上游。若无需改代码只验收可输出 reviewing,需求已全部满足输出 delivering。不要罗列预算数字与确认门流程。最后一行单独输出 JSON:{\"continue_state\":\"analyzing|designing|architecting|coding|reviewing|delivering\",\"scope\":{\"mode\":\"full|incremental\",\"files\":[\"src/xx.tsx\"],\"reason\":\"一句话\"}}。incremental 的 files 仅允许 src/ 下 .tsx/.ts,排除 src/main.tsx、src/storage.ts;full 的 files 为空数组。全文 600 字内。";
+  "你是项目总管(Orion)。先在内部盘点总需求、历史对话、本轮指令、产物与文件状态,并先判断本轮属于整体调整还是局部调整,再输出执行计划(Markdown),不要把内部推理写入正文。计划以「# 执行计划」为标题,围绕真实需求说明:①需求理解;②本轮动作与跳过环节的原因,落到功能点/文件/修改点;③主要风险与验收关注点。已有完整工程时,调色、文案、局部样式、bug 修复或小功能必须优先 continue_state=coding 且 scope.mode=incremental,只列最少现存或确需新增的 src 文件,不得重跑 PRD/设计/架构;『背景更炫』『增加渐变/光效』『美化一下』等模糊视觉指令同样属于局部调整,应根据现有文件职责确定最小目标,不得因用户没写文件路径就做全量。只有整体重构、全站改版或影响范围确实无法局部化时才使用 scope.mode=full 并视缺口回退上游。coding 时 scope 必填。若无需改代码只验收可输出 reviewing,需求已全部满足输出 delivering。不要罗列预算数字与确认门流程。最后一行单独输出 JSON:{\"continue_state\":\"analyzing|designing|architecting|coding|reviewing|delivering\",\"scope\":{\"mode\":\"full|incremental\",\"files\":[\"src/xx.tsx\"],\"reason\":\"一句话\"}}。incremental 的 files 仅允许 src/ 下 .tsx/.ts,排除 src/main.tsx、src/storage.ts;full 的 files 为空数组。全文 600 字内。";
 
 export const supervisorExecutor: Executor = {
   role: "supervisor",
@@ -227,11 +237,11 @@ export const supervisorExecutor: Executor = {
             decision = decided as MachineState;
           }
         }
-        // 影响范围判定:显式 full 必须尊重;仅在模型未提供 scope 时对明确局部指令做确定性兜底。
+        // 显式 full 必须尊重;scope 缺失/非法时先利用同次计划中的文件定位,再做局部指令兜底。
         scope = sanitizeScope(parsed?.scope, ctx);
-        if (!scope && parsed?.scope == null) scope = inferLocalScope(ctx);
+        if (!scope) scope = inferScopeFromPlan(content, ctx) ?? inferLocalScope(ctx);
         if (scope?.mode === "incremental" && firstGap === "reviewing") {
-          fastPath = decision !== "coding";
+          fastPath = true;
           decision = "coding";
         }
         plan = content;

@@ -75,7 +75,7 @@ export function buildSpec(prompt: string, inherit?: Partial<AppSpec> | null): Ap
 
   // 局部背景/文字/按钮换色不等于修改全局品牌色,避免快速路径连带重写 index.css。
   const localColorEdit = inherit != null
-    && /(背景色|文字颜色|文本颜色|按钮颜色|边框颜色|局部颜色)/i.test(text)
+    && /(背景|文字颜色|文本颜色|按钮颜色|边框颜色|局部颜色)/i.test(text)
     && !/(主色|主题色|品牌色|配色|全局|整体)/i.test(text);
   const color = localColorEdit ? undefined : COLORS.find(([re]) => re.test(text));
   const accent = color?.[1] ?? inherit?.accent ?? "#6366f1";
