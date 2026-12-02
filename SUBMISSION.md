@@ -10,7 +10,6 @@
 
 | 项目 | 地址 |
 | --- | --- |
-| 在线体验 | <http://101.201.234.206:3000> |
 | 源代码 | <https://github.com/zsforfuture/zs-atoms-resume>（public，默认分支 `main`） |
 | 说明文档 | 本文档；仓库内另有 [README.md](./README.md)、[docs/agent-production-readiness.md](./docs/agent-production-readiness.md) |
 | AI 工具账单 | 见第 10 节（待补充截图/账单） |
