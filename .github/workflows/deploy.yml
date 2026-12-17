@@ -1,8 +1,9 @@
 name: Deploy
 
 on:
-  push:
-    branches: [main]
+  # 暂停推送到 main 时自动构建和发布；恢复时取消下面两行注释。
+  # push:
+  #   branches: [main]
   workflow_dispatch: # 支持在 GitHub 页面手动触发
 
 jobs:
